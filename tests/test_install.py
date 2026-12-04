@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from council import cli, db, run
+from council import cli, db, efforts, run
 
 
 class LocationsTest(unittest.TestCase):
@@ -59,11 +59,12 @@ class PerQuestionChoicesTest(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, {"COUNCIL_HOME": self.tmp.name, "HOME": self.tmp.name})
         self.env.start()
         os.environ.pop("COUNCIL_DB", None)
-        self.saved = run.check_clis
+        self.saved = run.check_clis, efforts.supported
         run.check_clis = lambda members: None
+        efforts.supported = lambda cli, model: None  # don't ask the real CLIs
 
     def tearDown(self):
-        run.check_clis = self.saved
+        run.check_clis, efforts.supported = self.saved
         self.env.stop()
         self.tmp.cleanup()
 
@@ -93,6 +94,43 @@ class PerQuestionChoicesTest(unittest.TestCase):
     def test_a_choice_for_someone_not_on_the_question_is_refused(self):
         with self.assertRaises(SystemExit):
             run.parse_choices("gemini=x", ["claude", "codex"], "model")
+
+
+class EffortLevelTest(unittest.TestCase):
+    """The CLIs share level names, but not every model offers every level."""
+
+    def setUp(self):
+        self.saved = efforts.supported
+        offers = {"claude": efforts.CLAUDE_LEVELS, "codex": efforts.LEVELS, "agy": ["low", "medium", "high", "xhigh"]}
+        efforts.supported = lambda cli, model: offers[cli]
+        self.members = {n: run.Member(n, n, "", "high") for n in ["claude", "codex", "agy"]}
+
+    def tearDown(self):
+        efforts.supported = self.saved
+
+    def test_a_level_for_everyone_is_lowered_where_a_model_lacks_it(self):
+        chosen, notes = efforts.fit(self.members, {n: "max" for n in self.members}, set())
+        self.assertEqual(chosen, {"claude": "max", "codex": "max", "agy": "xhigh"})
+        self.assertEqual(len(notes), 1)
+
+    def test_a_level_named_for_one_member_that_it_lacks_is_refused(self):
+        with self.assertRaises(SystemExit):
+            efforts.fit(self.members, {"agy": "max"}, {"agy"})
+        self.assertEqual(efforts.fit(self.members, {"codex": "ultra"}, {"codex"})[0], {"codex": "ultra"})
+
+    def test_nearest_level(self):
+        self.assertEqual(efforts.nearest("ultra", ["low", "medium", "high"]), "high")
+        self.assertEqual(efforts.nearest("low", ["medium", "high"]), "medium")
+
+    def test_agy_refusal_is_recognised(self):
+        log = ('error: invalid model selection (--model "" --effort "max"): gemini-4-neon has no "max" '
+               'effort (available: low, medium, high, xhigh)')
+        self.assertEqual(efforts.agy_refusal(log), ("max", ["low", "medium", "high", "xhigh"]))
+        self.assertIsNone(efforts.agy_refusal("all good"))
+
+    def test_ultra_gets_four_times_the_time(self):
+        cfg = run.load_config(Path("/nonexistent"))
+        self.assertEqual(run.step_limit(cfg, run.Member("x", "codex", "", "ultra")), 60)
 
 
 class RunLockTest(unittest.TestCase):

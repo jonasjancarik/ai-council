@@ -83,8 +83,22 @@ council ask "..." --effort codex=xhigh,claude=low --background
 ```
 
 A bare value such as `--effort medium` applies to every member, and `member=value` sets one
-member. Effort levels are `low`, `medium`, `high`, `xhigh` and `max`. Leave out what the user
-didn't ask for: by default each CLI uses its own default model at `high` effort.
+member. Leave out what the user didn't ask for: by default each CLI uses its own default model at
+`high` effort.
+
+The CLIs use the same level names, but not every model offers every level:
+
+| Member | Levels |
+|---|---|
+| claude | `low`, `medium`, `high`, `xhigh`, `max` |
+| codex | `low` to `max`, plus `ultra` on most models (`codex debug models` lists each model's `supported_reasoning_levels`) |
+| agy | Gemini 4 Neon (the default) and Hydrogen: `low` to `xhigh`. Gemini 4 Carbon and the Claude models: `low` to `high` |
+
+A level meant for everyone, such as `--effort max`, is lowered for any member whose model lacks
+it (Antigravity would run at `xhigh`), and the council says so when the question opens. A level
+named for one member that its model lacks, such as `--effort agy=max`, is refused before the
+question starts, with the levels that model offers. Higher levels get more time: a step may take
+twice as long at `xhigh`, three times at `max` and four times at `ultra`.
 
 Each CLI has its own model names, so look them up instead of guessing:
 

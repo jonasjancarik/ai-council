@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import db
+from . import efforts as levels
 
 DEFAULT_CONFIG = Path(__file__).with_name("council.toml")
 
@@ -71,25 +72,29 @@ def load_config(path: Path | None = None) -> dict:
     return cfg
 
 
-def parse_choices(text: str | None, names: list[str], what: str) -> dict[str, str]:
-    """Read a per-question choice: 'claude=sonnet,agy=gemini-4-neon-high', or a bare value
-    such as 'medium' that applies to every member."""
-    if not text:
-        return {}
-    choices = {}
-    for part in (p.strip() for p in text.split(",")):
+def split_choices(text: str | None, names: list[str], what: str) -> tuple[str | None, dict[str, str]]:
+    """Read a per-question choice such as 'claude=sonnet,agy=gemini-4-neon-high' or 'medium'.
+    Returns (a bare value meant for every member, or None; {member: value} named one by one)."""
+    bare, named = None, {}
+    for part in (p.strip() for p in (text or "").split(",")):
         if not part:
             continue
         name, sep, value = part.partition("=")
         if not sep:
-            choices |= {n: part for n in names}
+            bare = part
             continue
         name, value = name.strip(), value.strip()
         if name not in names:
             raise SystemExit(f"--{what} names '{name}', who is not on this question "
                              f"(members: {', '.join(names)}).")
-        choices[name] = value
-    return choices
+        named[name] = value
+    return bare, named
+
+
+def parse_choices(text: str | None, names: list[str], what: str) -> dict[str, str]:
+    """A per-question choice as {member: value}, a bare value applying to every member."""
+    bare, named = split_choices(text, names, what)
+    return ({n: bare for n in names} if bare else {}) | named
 
 
 def member_settings(models: dict[str, str], efforts: dict[str, str]) -> dict[str, dict[str, str]]:
@@ -110,8 +115,15 @@ def with_topic_settings(cfg: dict, topic) -> dict:
     return cfg | {"members": members, "topic_timeout": topic["timeout_minutes"]}
 
 
+def save_member_setting(tid: int, member: str, key: str, value: str):
+    conn = db.connect()
+    chosen = json.loads(db.get_topic(conn, tid)["member_settings"] or "{}")
+    chosen.setdefault(member, {})[key] = value
+    conn.execute("UPDATE topics SET member_settings=? WHERE id=?", (json.dumps(chosen), tid))
+
+
 # Thinking harder takes longer: timeout_minutes is the limit at high effort or below.
-EFFORT_TIME = {"xhigh": 2, "max": 3}
+EFFORT_TIME = {"xhigh": 2, "max": 3, "ultra": 4}
 
 
 def step_limit(cfg: dict, member: Member) -> float:
@@ -249,6 +261,15 @@ async def wake(member: Member, prompt: str, workdir: Path, logfile: Path, cfg: d
             except TimeoutError:
                 proc.kill()
     set_working(tid, member.name, None)
+    if exit_code not in (0, None) and member.cli == "agy" and member.effort:
+        # agy refuses at once when its model lacks the level; run again at the nearest one
+        # it offers, and keep that level for the rest of the question.
+        refusal = levels.agy_refusal(logfile.read_text(errors="replace"))
+        if refusal and (lower := levels.nearest(member.effort, refusal[1])) != member.effort:
+            log(f"  {member.name}: its model has no '{member.effort}' effort, so it runs at {lower}")
+            save_member_setting(tid, member.name, "effort", lower)
+            cfg["members"] = cfg["members"] | {member.name: replace(member, effort=lower)}
+            return await wake(replace(member, effort=lower), prompt, workdir, logfile, cfg, tid, step, round_)
     secs = time.time() - started
     model, effort, tokens = reported_model(member, logfile, agy_log)
     db.record_run(
@@ -470,7 +491,16 @@ def open_topic(question: str, title: str = "", context: str = "", workdir: Path 
         raise SystemExit(f"Unknown member(s): {', '.join(unknown)}. Members are set in council.toml "
                          f"(yours: {config_path()}).")
     check_clis([cfg["members"][n] for n in names])
-    chosen = member_settings(parse_choices(models, names, "model"), parse_choices(efforts, names, "effort"))
+    models = parse_choices(models, names, "model")
+    bare, named = split_choices(efforts, names, "effort")
+    chosen_efforts = ({n: bare for n in names} if bare else {}) | named
+    # Not every model offers every level: refuse a level named for one member that its model
+    # lacks, and lower a level meant for everyone to the nearest one each model has.
+    with_models = {n: replace(cfg["members"][n], model=models.get(n, cfg["members"][n].model)) for n in names}
+    chosen_efforts, notes = levels.fit(with_models, chosen_efforts, set(named))
+    for note in notes:
+        log(note)
+    chosen = member_settings(models, chosen_efforts)
     workdir = (workdir or Path.cwd()).resolve()
     context = f"Working directory: {workdir}" + (f"\n\n{context.strip()}" if context.strip() else "")
     conn = db.connect()

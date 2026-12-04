@@ -105,6 +105,33 @@ class SilentMemberTest(unittest.TestCase):
         self.assertEqual(note, "took no part: hit the time limit on its answer")
 
 
+class AgyEffortRetryTest(unittest.TestCase):
+    """agy refuses at once when its model lacks the level; the step runs again at one it has."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["COUNCIL_HOME"] = self.tmp.name
+        os.environ["COUNCIL_DB"] = str(Path(self.tmp.name) / "board.db")
+        self.tid = db.create_topic(db.connect(), "T", "Q?", MEMBERS, "agy")
+        self.saved = run.build_command
+        refusal = 'echo \'gemini-4-neon has no "max" effort (available: low, medium, high, xhigh)\'; exit 1'
+        run.build_command = lambda member, *a: (["sh", "-c", refusal] if member.effort == "max" else ["true"])
+
+    def tearDown(self):
+        run.build_command = self.saved
+        self.tmp.cleanup()
+
+    def test_the_step_runs_again_at_the_nearest_level(self):
+        cfg = config()
+        agy = run.Member("agy", "agy", "", "max")
+        ok = asyncio.run(run.wake(agy, "p", Path(self.tmp.name), Path(self.tmp.name) / "step.log",
+                                  cfg, self.tid, "proposal", 0))
+        self.assertTrue(ok)
+        self.assertEqual(cfg["members"]["agy"].effort, "xhigh")
+        topic = db.get_topic(db.connect(), self.tid)
+        self.assertEqual(run.with_topic_settings(config(), topic)["members"]["agy"].effort, "xhigh")
+
+
 class TimeLimitTest(unittest.TestCase):
     def test_harder_thinking_gets_more_time(self):
         cfg = config()

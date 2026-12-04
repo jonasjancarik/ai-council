@@ -23,8 +23,9 @@ timeout_minutes = 15
 
 # Each member is one CLI on this machine. Leave model empty to use that CLI's default
 # (see `agy models` for Antigravity's list; agy can also run Claude models).
-# effort is the thinking effort: low, medium, high, xhigh or max. Claude Code does not report the
-# effort it ran at, so set it here if you want to know it.
+# effort is the thinking effort: low, medium, high, xhigh, max, or ultra (Codex only). Not every
+# model offers every level; the council lowers a level a model lacks to the nearest one it has.
+# Claude Code does not report the effort it ran at, so set it here if you want to know it.
 [members.claude]
 cli = "claude"
 model = ""

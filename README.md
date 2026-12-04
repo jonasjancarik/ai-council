@@ -70,9 +70,15 @@ Options for `ask`: `--members claude,codex` (only some members), `--chair codex`
 `--model claude=sonnet,agy=gemini-4-neon-high` and `--effort medium` or `--effort codex=xhigh`
 (models and thinking effort for this question only; they override `council.toml`),
 `--timeout 40` (how long each member may take on each step; by default 15 minutes at high effort,
-twice that at xhigh and three times at max),
+twice that at xhigh, three times at max and four times at ultra),
 `--context "..."` or `--context-file notes.md`, and `--cwd DIR` (the folder members may read;
 the default is the current folder). Pass `-` as the question to read it from stdin.
+
+The CLIs share effort level names, but not every model offers every level: Antigravity's Gemini 4
+Neon stops at `xhigh` and Gemini 4 Carbon at `high`, while Codex adds `ultra`. The council looks up
+what each member's model offers (`codex debug models`, `agy models`). A level meant for everyone
+is lowered where a model lacks it, and a level named for one member that it lacks is refused
+before the question starts.
 
 Members, their model and thinking effort, the default number of rounds, the chair, blinding and
 the time limit for each step are set in `council.toml`. The built-in settings are in
