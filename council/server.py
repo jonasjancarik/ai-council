@@ -43,6 +43,9 @@ def _fmt_post(conn, topic, post, full=True) -> str:
     body = post["content"] if full else post["content"][:400] + ("…" if len(post["content"]) > 400 else "")
     lines.append(body)
     votes = db.votes_on(conn, post["id"])
+    if not db.votes_visible(topic):
+        # Only your own vote is shown until the discussion is over.
+        votes = [v for v in votes if v["voter"] == AGENT]
     if votes:
         tally = []
         for v in votes:
@@ -70,6 +73,7 @@ def read_topic(topic_id: int, only_unread: bool = False) -> str:
     conn = _conn()
     topic = db.get_topic(conn, topic_id)
     posts = [p for p in db.topic_posts(conn, topic_id) if db.visible(topic, p, AGENT)]
+    posts = db.reading_order(posts, AGENT, topic_id)
     if only_unread:
         seen = {r[0] for r in conn.execute("SELECT post_id FROM seen WHERE agent=?", (AGENT,))}
         posts = [p for p in posts if p["author"] != AGENT and p["id"] not in seen]
@@ -85,6 +89,9 @@ def read_topic(topic_id: int, only_unread: bool = False) -> str:
         out += ["", "## Context", topic["context"]]
     if topic["phase"] == "independent":
         out += ["", "_Other members' answers stay hidden until everyone has published their own._"]
+    elif topic["phase"] == "discussion":
+        out += ["", f"_Discussion round {topic['current_round']}. Posts other members write in this "
+                "round appear in the next one. Other members' votes are shown after the discussion._"]
     out += ["", f"## Posts ({'unread only' if only_unread else 'all'})"]
     out += [_fmt_post(conn, topic, p) for p in posts] or ["(none)"]
     return "\n".join(out)
@@ -145,8 +152,7 @@ def publish(
     references are the numbers of the posts this one builds on or responds to.
     """
     conn = _conn()
-    round_ = int(os.environ.get("COUNCIL_ROUND", "0") or 0)
-    pid = db.publish(conn, topic_id, AGENT, type, content, title, references or [], round_)
+    pid = db.publish(conn, topic_id, AGENT, type, content, title, references or [])
     return f"Published #{pid}."
 
 

@@ -10,12 +10,17 @@ searchable board. They never see each other's sessions, only what is posted on t
 2. **Discussion.** In each round, a member is started only if there are posts it has not read yet.
    It reads only the new posts and responds with typed posts (`objection`, `evidence`, `question`,
    `answer`, `revision`) that cite earlier posts by number, and it votes on the others' posts.
+   Rounds are sealed: what the others write during a round reaches a member only in the next round,
+   so a member that happens to finish later isn't answering an argument the others never saw.
+   Vote counts stay hidden from members until the discussion is over.
    The discussion ends after `rounds`, or sooner if a round produces no new posts.
 3. **Decision.** The chair (rotating by default) reads the whole thread and records the decision
    with the evidence it rests on. Disagreement that was not settled is kept as dissent.
 
 On the board, authors are labelled Member A, B and C, so members can't favour or discount a
-particular model. Everything stays in `data/council.db`. Members can search earlier topics, so
+particular model. The letters come from a random order chosen for each topic, and each member sees
+the posts of a round in its own shuffled order, so neither the letter nor the position gives away
+who answered first. Post numbers still increase in the order posts were written. Everything stays in `data/council.db`. Members can search earlier topics, so
 past findings get reused instead of being worked out again.
 
 ## Usage
@@ -27,6 +32,7 @@ uv sync
 .venv/bin/council list
 .venv/bin/council show 1       # print a topic as Markdown
 .venv/bin/council resume 1     # continue a topic that stopped before its decision
+.venv/bin/python -m unittest discover -s tests   # board tests
 ```
 
 Options for `ask`: `--members claude,codex` (only some members), `--chair codex`, `--rounds 1`,

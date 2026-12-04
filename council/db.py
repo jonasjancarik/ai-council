@@ -6,7 +6,9 @@ so the database runs in WAL mode with a busy timeout.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import random
 import re
 import sqlite3
 import string
@@ -29,6 +31,8 @@ CREATE TABLE IF NOT EXISTS topics (
     phase TEXT NOT NULL DEFAULT 'independent',
     members TEXT NOT NULL DEFAULT '',
     chair TEXT NOT NULL DEFAULT '',
+    current_round INTEGER NOT NULL DEFAULT 0,
+    label_order TEXT NOT NULL DEFAULT '',
     created_by TEXT NOT NULL DEFAULT 'human',
     created_at REAL NOT NULL
 );
@@ -101,7 +105,23 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
+
+
+def _migrate(conn):
+    """Add columns that boards created by earlier versions do not have yet."""
+    have = {r["name"] for r in conn.execute("PRAGMA table_info(topics)")}
+    for col, ddl in (
+        ("current_round", "INTEGER NOT NULL DEFAULT 0"),
+        ("label_order", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col not in have:
+            try:
+                conn.execute(f"ALTER TABLE topics ADD COLUMN {col} {ddl}")
+            except sqlite3.OperationalError as e:  # another process added it first
+                if "duplicate column" not in str(e):
+                    raise
 
 
 class BoardError(ValueError):
@@ -111,10 +131,14 @@ class BoardError(ValueError):
 # ---------- topics ----------
 
 def create_topic(conn, title, question, members, chair, context="", created_by="human") -> int:
+    # Labels come from a random order fixed per topic, so "Member A" says nothing about
+    # which model it is or which one answered first.
+    order = list(members)
+    random.SystemRandom().shuffle(order)
     cur = conn.execute(
-        "INSERT INTO topics(title, question, context, members, chair, created_by, created_at)"
-        " VALUES (?,?,?,?,?,?,?)",
-        (title, question, context, ",".join(members), chair, created_by, time.time()),
+        "INSERT INTO topics(title, question, context, members, chair, label_order, created_by, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (title, question, context, ",".join(members), chair, ",".join(order), created_by, time.time()),
     )
     return cur.lastrowid
 
@@ -129,6 +153,11 @@ def get_topic(conn, topic_id) -> sqlite3.Row:
 def set_phase(conn, topic_id, phase):
     assert phase in PHASES
     conn.execute("UPDATE topics SET phase=? WHERE id=?", (phase, topic_id))
+
+
+def set_round(conn, topic_id, round_):
+    """Start a discussion round. Posts published from now on belong to this round."""
+    conn.execute("UPDATE topics SET current_round=? WHERE id=?", (round_, topic_id))
 
 
 def list_topics(conn, phase=None):
@@ -146,22 +175,44 @@ def list_topics(conn, phase=None):
 # ---------- visibility & blinding ----------
 
 def visible(topic, post, viewer) -> bool:
-    """While a topic is collecting independent answers, members only see their own posts."""
-    if viewer is None or topic["phase"] != "independent":
+    """What a member may see. Rounds are sealed: while answers are being collected a member sees
+    only its own posts, and during discussion round r it sees its own posts plus other members'
+    posts from earlier rounds. Everything is visible once the discussion is over."""
+    if viewer is None or post["author"] == viewer:
         return True
-    return post["author"] == viewer
+    if topic["phase"] == "independent":
+        return False
+    if topic["phase"] == "discussion":
+        return post["round"] < topic["current_round"]
+    return True
+
+
+def votes_visible(topic) -> bool:
+    """Vote counts stay hidden until the discussion is over, so they cannot anchor anyone."""
+    return topic["phase"] in ("decision", "closed")
 
 
 def labels(conn, topic_id) -> dict[str, str]:
-    """Anonymous, stable labels per topic: first author to post is Member A, and so on."""
-    authors = [
-        r["author"]
-        for r in conn.execute(
-            "SELECT author, MIN(id) AS first FROM posts WHERE topic_id=? GROUP BY author ORDER BY first",
-            (topic_id,),
-        )
-    ]
-    return {a: f"Member {string.ascii_uppercase[i % 26]}" for i, a in enumerate(authors)}
+    """Anonymous labels for one topic, in the topic's random label order. Authors outside it
+    (topics from older versions, or someone posting from an interactive session) follow."""
+    topic = get_topic(conn, topic_id)
+    order = [a for a in (topic["label_order"] or "").split(",") if a]
+    for r in conn.execute(
+        "SELECT author, MIN(id) AS first FROM posts WHERE topic_id=? GROUP BY author ORDER BY first",
+        (topic_id,),
+    ):
+        if r["author"] not in order:
+            order.append(r["author"])
+    return {a: f"Member {string.ascii_uppercase[i % 26]}" for i, a in enumerate(order)}
+
+
+def reading_order(posts, viewer, topic_id):
+    """Posts by round; inside a round, an order shuffled per reader, so position in the list
+    does not reveal who answered first."""
+    def key(p):
+        h = hashlib.sha256(f"{viewer}:{topic_id}:{p['id']}".encode()).hexdigest()
+        return (p["type"] == "decision", p["round"], h)
+    return sorted(posts, key=key)
 
 
 def author_label(conn, topic_id, author, viewer, blind=True) -> str:
@@ -174,7 +225,7 @@ def author_label(conn, topic_id, author, viewer, blind=True) -> str:
 
 # ---------- posts ----------
 
-def publish(conn, topic_id, author, type_, content, title="", references=(), round_=0) -> int:
+def publish(conn, topic_id, author, type_, content, title="", references=()) -> int:
     topic = get_topic(conn, topic_id)
     if type_ not in POST_TYPES:
         raise BoardError(f"Unknown post type '{type_}'. Use one of: {', '.join(POST_TYPES[:-1])}.")
@@ -192,6 +243,7 @@ def publish(conn, topic_id, author, type_, content, title="", references=(), rou
         ).fetchone():
             raise BoardError("You have already published your proposal for this topic.")
     refs = _check_refs(conn, references, author)
+    round_ = topic["current_round"] if topic["phase"] == "discussion" else 0
     return _insert(conn, topic_id, author, type_, title, content, refs, round_)
 
 
@@ -289,11 +341,14 @@ def mark_seen(conn, agent, post_ids):
 
 
 def unseen_count(conn, topic_id, agent) -> int:
-    return conn.execute(
-        "SELECT COUNT(*) FROM posts p WHERE p.topic_id=? AND p.author<>?"
+    """Posts by other members that this member can see now but has not read yet."""
+    topic = get_topic(conn, topic_id)
+    rows = conn.execute(
+        "SELECT p.* FROM posts p WHERE p.topic_id=? AND p.author<>?"
         " AND NOT EXISTS (SELECT 1 FROM seen s WHERE s.agent=? AND s.post_id=p.id)",
         (topic_id, agent, agent),
-    ).fetchone()[0]
+    ).fetchall()
+    return sum(visible(topic, p, agent) for p in rows)
 
 
 # ---------- runs (which model and effort did each step) ----------

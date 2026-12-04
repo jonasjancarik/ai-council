@@ -227,8 +227,10 @@ def prompt_discussion(member, n, tid, rnd, rounds):
     )
     return preamble(member, n) + (
         f"Topic #{tid} is in discussion, round {rnd} of {rounds}.{last}\n"
-        f"1. Call read_topic({tid}, only_unread=true) to see what the other members posted since you "
-        "last looked. Read the whole topic or single posts if you need more context.\n"
+        f"1. Call read_topic({tid}, only_unread=true) to see what the other members posted in earlier "
+        "rounds that you have not read yet. Read the whole topic or single posts if you need more "
+        "context. Posts the others write during this round reach you in the next round, and their "
+        "votes are shown only after the discussion.\n"
         "2. Respond only where you add something: an 'objection' to a specific claim, 'evidence', a "
         "'question', an 'answer' to a question about your posts, or a 'revision' of your position. "
         "Cite the posts you respond to in references. One point per post.\n"
@@ -306,21 +308,25 @@ async def run_topic(tid: int, cfg: dict, workdir: Path, rounds: int | None = Non
 
     topic = db.get_topic(conn, tid)
     if topic["phase"] == "discussion":
-        done_rounds = conn.execute("SELECT COALESCE(MAX(round),0) FROM posts WHERE topic_id=?", (tid,)).fetchone()[0]
-        for rnd in range(done_rounds + 1, rounds + 1):
+        # A resumed topic restarts the round it stopped in; members who finished that round
+        # have nothing unread and are not woken again.
+        for rnd in range(max(1, topic["current_round"]), rounds + 1):
+            # The round starts on the board before anyone is woken, so every post written
+            # during it is stamped with it and stays hidden from the others until the next round.
+            db.set_round(conn, tid, rnd)
             active = [m for m in members if db.unseen_count(conn, tid, m.name) > 0]
             if not active:
                 log(f"Round {rnd}: nothing new for anyone to read; ending the discussion")
                 break
-            before = conn.execute("SELECT MAX(id) FROM posts WHERE topic_id=?", (tid,)).fetchone()[0]
             log(f"Round {rnd}/{rounds}: waking {', '.join(m.name for m in active)}")
             await asyncio.gather(*(
                 wake(m, prompt_discussion(m, n, tid, rnd, rounds), workdir,
                      runs / f"{rnd}-discussion-{m.name}.log", cfg, tid, "discussion", rnd)
                 for m in active
             ))
-            conn.execute("UPDATE posts SET round=? WHERE topic_id=? AND id>?", (rnd, tid, before))
-            new = conn.execute("SELECT COUNT(*) FROM posts WHERE topic_id=? AND id>?", (tid, before)).fetchone()[0]
+            new = conn.execute(
+                "SELECT COUNT(*) FROM posts WHERE topic_id=? AND round=?", (tid, rnd)
+            ).fetchone()[0]
             log(f"  {new} new post(s)")
             if new == 0:
                 break
