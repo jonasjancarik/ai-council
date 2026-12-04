@@ -77,6 +77,12 @@ the time limit for each step are set in `council.toml`. The built-in settings ar
 `council/council.toml`; `council config --init` copies them to `~/.config/ai-council/council.toml`
 for you to edit. Each step's full CLI output is saved in `~/.local/share/ai-council/runs/topic-N/`.
 
+`council web` shows every question with its decision and dissent first, then the thread round by
+round. Hovering a post number previews that post, and an outline beside the thread follows your
+place. While a council is running, the page shows who is working on what and updates by itself.
+A question that stopped before its decision is marked, with the command that continues it. The
+search box covers everything the council has written.
+
 The web view shows which model and effort each member actually used, for every step and on every
 post, as the CLI reported it. Codex and Antigravity report both values. Claude Code reports its
 model, plus a helper model (Haiku) it uses for side jobs, but not its effort, so for Claude the page

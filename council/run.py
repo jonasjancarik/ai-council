@@ -223,6 +223,7 @@ async def wake(member: Member, prompt: str, workdir: Path, logfile: Path, cfg: d
     logfile.parent.mkdir(parents=True, exist_ok=True)
     started = time.time()
     exit_code = None
+    set_working(tid, member.name, {"step": step, "round": round_, "since": started})
     with logfile.open("w") as out:
         out.write("$ " + " ".join(cmd[:3]) + " …\n\n" + prompt + "\n\n---\n")
         out.flush()
@@ -238,6 +239,7 @@ async def wake(member: Member, prompt: str, workdir: Path, logfile: Path, cfg: d
                 await asyncio.wait_for(proc.wait(), timeout=10)
             except TimeoutError:
                 proc.kill()
+    set_working(tid, member.name, None)
     secs = time.time() - started
     model, effort, tokens = reported_model(member, logfile, agy_log)
     db.record_run(
@@ -503,6 +505,37 @@ def resume(tid: int, workdir: Path | None = None, rounds: int | None = None):
 
 # ---------- is a topic still being worked on? ----------
 
+def working_file(tid: int) -> Path:
+    return db.runs_dir() / f"topic-{tid}" / "working.json"
+
+
+def set_working(tid: int, member: str, what: dict | None):
+    """Record which members are working on the topic right now, for the web view."""
+    path = working_file(tid)
+    try:
+        now = json.loads(path.read_text())
+    except (OSError, ValueError):
+        now = {}
+    if what is None:
+        now.pop(member, None)
+    else:
+        now[member] = what
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(now))
+    tmp.replace(path)
+
+
+def working(tid: int) -> dict:
+    """Members working on the topic now: {name: {step, round, since}}. Empty when no run is going."""
+    if not running_pid(tid):
+        return {}
+    try:
+        return json.loads(working_file(tid).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
 def lock_file(tid: int) -> Path:
     return db.runs_dir() / f"topic-{tid}" / "running.pid"
 
@@ -533,6 +566,7 @@ def claim(tid: int):
 def release(tid: int):
     if running_pid(tid) in (None, os.getpid()):
         lock_file(tid).unlink(missing_ok=True)
+        working_file(tid).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
