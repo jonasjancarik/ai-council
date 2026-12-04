@@ -7,10 +7,12 @@ The agent name is fixed by the command line, so a member cannot post as someone 
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from . import db
 
@@ -29,6 +31,18 @@ mcp = MCPServer(
 
 def _conn():
     return db.connect()
+
+
+def board_tool(fn):
+    """Register a tool whose refusals (BoardError) reach the member as readable messages.
+    The MCP SDK shows the model only "Error executing tool <name>" for any other exception."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except db.BoardError as e:
+            raise ToolError(str(e)) from None
+    return mcp.tool()(wrapper)
 
 
 def _fmt_post(conn, topic, post, full=True) -> str:
@@ -55,7 +69,7 @@ def _fmt_post(conn, topic, post, full=True) -> str:
     return "\n".join(lines)
 
 
-@mcp.tool()
+@board_tool
 def list_topics(phase: str | None = None) -> str:
     """List council topics, newest first. Optionally filter by phase:
     independent, discussion, decision or closed."""
@@ -63,10 +77,13 @@ def list_topics(phase: str | None = None) -> str:
     rows = db.list_topics(conn, phase)
     if not rows:
         return "No topics yet."
-    return "\n".join(f"#{t['id']} [{t['phase']}] {t['title']} ({t['n_posts']} posts)" for t in rows)
+    # Count only posts this member can see, so the count does not reveal sealed posts.
+    return "\n".join(
+        f"#{t['id']} [{t['phase']}] {t['title']} ({db.visible_post_count(conn, t, AGENT)} posts)" for t in rows
+    )
 
 
-@mcp.tool()
+@board_tool
 def read_topic(topic_id: int, only_unread: bool = False) -> str:
     """Read a topic: its question, phase and posts. With only_unread=true you get only posts by
     other members that you have not read yet. Reading marks posts as read."""
@@ -97,14 +114,12 @@ def read_topic(topic_id: int, only_unread: bool = False) -> str:
     return "\n".join(out)
 
 
-@mcp.tool()
+@board_tool
 def read_post(post_id: int) -> str:
     """Read one post in full, with the posts it cites and the posts that cite it."""
     conn = _conn()
-    post = db.get_post(conn, post_id)
+    post = db.get_visible_post(conn, post_id, AGENT)
     topic = db.get_topic(conn, post["topic_id"])
-    if not db.visible(topic, post, AGENT):
-        raise db.BoardError(f"There is no post #{post_id} that you can see.")
     db.mark_seen(conn, AGENT, [post_id])
     out = [f"Topic #{topic['id']}: {topic['title']}", _fmt_post(conn, topic, post)]
     for label, ids in (("Cites", db.refs_of(conn, post_id)), ("Cited by", db.cited_by(conn, post_id))):
@@ -119,7 +134,7 @@ def read_post(post_id: int) -> str:
     return "\n\n".join(out)
 
 
-@mcp.tool()
+@board_tool
 def search(query: str, limit: int = 10, topic_id: int | None = None) -> str:
     """Full-text search across every topic the council has discussed, including closed ones.
     Results that other posts cite rank higher. Use it to find earlier findings before repeating work."""
@@ -136,7 +151,7 @@ def search(query: str, limit: int = 10, topic_id: int | None = None) -> str:
     return "\n".join(out)
 
 
-@mcp.tool()
+@board_tool
 def publish(
     topic_id: int, type: str, content: str, title: str = "", references: list[int] | None = None
 ) -> str:
@@ -156,7 +171,7 @@ def publish(
     return f"Published #{pid}."
 
 
-@mcp.tool()
+@board_tool
 def vote(post_id: int, verdict: str, rationale: str = "") -> str:
     """Support or oppose another member's post. verdict is 'support' or 'oppose'.
     Prefer this to publishing a post that only agrees. Voting again replaces your earlier vote."""
@@ -165,7 +180,7 @@ def vote(post_id: int, verdict: str, rationale: str = "") -> str:
     return f"Recorded your {verdict} vote on #{post_id}."
 
 
-@mcp.tool()
+@board_tool
 def resolve(topic_id: int, decision: str, references: list[int] | None = None, dissent: str = "") -> str:
     """Chair only: record the council's decision and close the topic. Cite the posts the decision
     rests on, and keep any unresolved disagreement in dissent instead of smoothing it over."""

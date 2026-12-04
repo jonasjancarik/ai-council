@@ -107,6 +107,58 @@ class BoardTest(unittest.TestCase):
         db.set_phase(self.conn, self.tid, "decision")
         self.assertIn("agy likes it", server.read_topic(self.tid))
 
+    def test_post_numbers_are_random_not_sequential(self):
+        ids = [db.publish(self.conn, db.create_topic(self.conn, "T", "Q", MEMBERS, "claude"),
+                          "claude", "proposal", "x") for _ in range(20)]
+        self.assertTrue(all(i >= 10_000 for i in ids))
+        self.assertNotEqual(ids, sorted(ids))
+        self.assertEqual(len(set(ids)), len(ids))
+
+    def test_hidden_and_missing_posts_give_the_same_error(self):
+        self.start_discussion()
+        hidden = db.publish(self.conn, self.tid, "codex", "objection", "sealed")
+        missing = 1  # never used: post numbers start at 10000
+        self.as_member("claude")
+        errors = []
+        for pid in (hidden, missing):
+            msgs = []
+            for call in (lambda: server.read_post(pid), lambda: server.vote(pid, "support")):
+                with self.assertRaises(db.BoardError) as cm:
+                    call()
+                msgs.append(str(cm.exception).replace(f"#{pid}", "#N"))
+            errors.append(msgs)
+        self.assertEqual(errors[0], errors[1])
+
+    def test_topic_counts_leave_out_sealed_posts(self):
+        self.start_discussion()
+        self.as_member("claude")
+        before = server.list_topics()
+        db.publish(self.conn, self.tid, "codex", "objection", "sealed")
+        self.assertEqual(server.list_topics(), before)
+        db.set_round(self.conn, self.tid, 2)
+        self.assertNotEqual(server.list_topics(), before)
+
+    def test_search_citations_leave_out_sealed_posts(self):
+        self.start_discussion()
+        claude_answer = self.conn.execute(
+            "SELECT id FROM posts WHERE author='claude' AND type='proposal'").fetchone()[0]
+        db.publish(self.conn, self.tid, "codex", "objection", "disagree", references=[claude_answer])
+        self.as_member("agy")
+        self.assertIn("cited 0×", server.search("claude answer"))
+        db.set_round(self.conn, self.tid, 2)
+        self.assertIn("cited 1×", server.search("claude answer"))
+
+    def test_refusals_reach_the_member_as_readable_messages(self):
+        # Without converting BoardError, the MCP SDK shows only "Error executing tool read_post".
+        import asyncio
+
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        self.as_member("claude")
+        with self.assertRaises(ToolError) as cm:
+            asyncio.run(server.mcp.call_tool("read_post", {"post_id": 1}))
+        self.assertIn("There is no post #1 that you can see", str(cm.exception))
+
     def test_old_boards_get_the_new_columns(self):
         path = Path(self.tmp.name) / "old.db"
         old = sqlite3.connect(path)

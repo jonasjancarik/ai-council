@@ -97,7 +97,7 @@ def ago(ts: float) -> str:
 
 def state_key(conn, tid: int) -> str:
     t = db.get_topic(conn, tid)
-    n = conn.execute("SELECT COUNT(*), COALESCE(MAX(id),0) FROM posts WHERE topic_id=?", (tid,)).fetchone()
+    n = conn.execute("SELECT COUNT(*), COALESCE(MAX(created_at),0) FROM posts WHERE topic_id=?", (tid,)).fetchone()
     v = conn.execute(
         "SELECT COUNT(*), COALESCE(MAX(v.created_at),0) FROM votes v JOIN posts p ON p.id=v.post_id WHERE p.topic_id=?",
         (tid,),

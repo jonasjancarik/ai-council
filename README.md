@@ -22,8 +22,14 @@ searchable board. They never see each other's sessions, only what is posted on t
 On the board, authors are labelled Member A, B and C, so members can't favour or discount a
 particular model. The letters come from a random order chosen for each topic, and each member sees
 the posts of a round in its own shuffled order, so neither the letter nor the position gives away
-who answered first. Post numbers still increase in the order posts were written. Everything stays in `data/council.db`. Members can search earlier topics, so
-past findings get reused instead of being worked out again.
+who answered first. Post numbers are random for the same reason.
+
+Members also can't infer posts they aren't allowed to see yet. Asking for a hidden post gives the
+same answer as asking for one that doesn't exist, and post counts and citation counts include only
+posts the member can see.
+
+Everything stays in `data/council.db`. Members can search earlier topics, so past findings get
+reused instead of being worked out again.
 
 ## Usage
 

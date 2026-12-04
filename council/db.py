@@ -198,7 +198,7 @@ def labels(conn, topic_id) -> dict[str, str]:
     topic = get_topic(conn, topic_id)
     order = [a for a in (topic["label_order"] or "").split(",") if a]
     for r in conn.execute(
-        "SELECT author, MIN(id) AS first FROM posts WHERE topic_id=? GROUP BY author ORDER BY first",
+        "SELECT author, MIN(created_at) AS first FROM posts WHERE topic_id=? GROUP BY author ORDER BY first",
         (topic_id,),
     ):
         if r["author"] not in order:
@@ -261,15 +261,31 @@ def _check_refs(conn, references, viewer):
     return sorted(set(refs))
 
 
+_rng = random.SystemRandom()
+
+
+def _new_post_id(conn) -> int:
+    """A random, unused post number. Sequential numbers would tell members who posted first,
+    and let them probe the next number to see whether others have posted in a sealed round."""
+    low, high = 10_000, 99_999
+    for attempt in range(200):
+        if attempt == 100:  # the five-digit range is getting crowded
+            low, high = 100_000, 999_999
+        pid = _rng.randint(low, high)
+        if not conn.execute("SELECT 1 FROM posts WHERE id=?", (pid,)).fetchone():
+            return pid
+    raise BoardError("Could not find a free post number; try again.")
+
+
 def _insert(conn, topic_id, author, type_, title, content, refs, round_):
     conn.execute("BEGIN IMMEDIATE")
     try:
-        cur = conn.execute(
-            "INSERT INTO posts(topic_id, author, type, title, content, round, created_at)"
-            " VALUES (?,?,?,?,?,?,?)",
-            (topic_id, author, type_, title.strip(), content.strip(), round_, time.time()),
+        pid = _new_post_id(conn)
+        conn.execute(
+            "INSERT INTO posts(id, topic_id, author, type, title, content, round, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (pid, topic_id, author, type_, title.strip(), content.strip(), round_, time.time()),
         )
-        pid = cur.lastrowid
         conn.executemany("INSERT INTO refs(post_id, ref_id) VALUES (?,?)", [(pid, r) for r in refs])
         conn.execute("INSERT OR IGNORE INTO seen(agent, post_id) VALUES (?,?)", (author, pid))
         conn.execute("COMMIT")
@@ -297,10 +313,7 @@ def resolve(conn, topic_id, author, decision, references=(), dissent="") -> int:
 def vote(conn, post_id, voter, verdict, rationale=""):
     if verdict not in VERDICTS:
         raise BoardError("Vote 'support' or 'oppose'.")
-    post = get_post(conn, post_id)
-    topic = get_topic(conn, post["topic_id"])
-    if not visible(topic, post, voter):
-        raise BoardError(f"There is no post #{post_id} that you can see.")
+    post = get_visible_post(conn, post_id, voter)
     if post["author"] == voter:
         raise BoardError("You cannot vote on your own post.")
     conn.execute(
@@ -318,8 +331,34 @@ def get_post(conn, post_id) -> sqlite3.Row:
     return row
 
 
+def get_visible_post(conn, post_id, viewer) -> sqlite3.Row:
+    """A post as a member may see it. A post that does not exist and one that is still hidden
+    give the same answer, so members cannot learn that a hidden post exists."""
+    row = conn.execute("SELECT * FROM posts WHERE id=?", (post_id,)).fetchone()
+    if not row or not visible(get_topic(conn, row["topic_id"]), row, viewer):
+        raise BoardError(f"There is no post #{post_id} that you can see.")
+    return row
+
+
 def topic_posts(conn, topic_id):
-    return conn.execute("SELECT * FROM posts WHERE topic_id=? ORDER BY id", (topic_id,)).fetchall()
+    # Post numbers are random, so order by time.
+    return conn.execute(
+        "SELECT * FROM posts WHERE topic_id=? ORDER BY created_at, id", (topic_id,)
+    ).fetchall()
+
+
+def visible_post_count(conn, topic, viewer) -> int:
+    return sum(visible(topic, p, viewer) for p in topic_posts(conn, topic["id"]))
+
+
+def visible_citations(conn, post_id, viewer) -> int:
+    """How many posts this member can see cite the post."""
+    n = 0
+    for p in conn.execute(
+        "SELECT p.* FROM refs r JOIN posts p ON p.id=r.post_id WHERE r.ref_id=?", (post_id,)
+    ):
+        n += visible(get_topic(conn, p["topic_id"]), p, viewer)
+    return n
 
 
 def refs_of(conn, post_id) -> list[int]:
@@ -403,8 +442,7 @@ def search(conn, query, viewer=None, limit=10, topic_id=None):
     match = " OR ".join(f'"{w}"' for w in words)
     sql = (
         "SELECT p.*, snippet(posts_fts, 1, '[', ']', ' … ', 24) AS snippet,"
-        " bm25(posts_fts) AS rank,"
-        " (SELECT COUNT(*) FROM refs r WHERE r.ref_id=p.id) AS citations"
+        " bm25(posts_fts) AS rank"
         " FROM posts_fts JOIN posts p ON p.id=posts_fts.rowid"
         " WHERE posts_fts MATCH ?"
     )
@@ -412,13 +450,13 @@ def search(conn, query, viewer=None, limit=10, topic_id=None):
     if topic_id is not None:
         sql += " AND p.topic_id=?"
         args.append(topic_id)
-    # Posts that other members build on rank higher.
-    sql += " ORDER BY rank - 0.5 * citations LIMIT ?"
-    args.append(limit * 3)
-    out = []
+    sql += " ORDER BY rank LIMIT ?"
+    args.append(max(limit * 5, 50))
+    found = []
     for row in conn.execute(sql, args):
         if visible(get_topic(conn, row["topic_id"]), row, viewer):
-            out.append(row)
-        if len(out) >= limit:
-            break
-    return out
+            # Only citations the reader can see count, so hidden posts cannot be inferred.
+            found.append(dict(row) | {"citations": visible_citations(conn, row["id"], viewer)})
+    # Posts that other members build on rank higher (bm25: lower is better).
+    found.sort(key=lambda r: r["rank"] - 0.5 * r["citations"])
+    return found[:limit]
