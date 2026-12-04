@@ -62,8 +62,39 @@ home folder. If your shell runs in a sandbox, run the council commands outside i
   not signed in.
 - `--rounds 1` gives a shorter discussion. The default is 2.
 - `--chair claude` asks a particular member to write the decision.
+- `--model` and `--effort` choose models and thinking effort for this question only (see below).
 - `--title "..."` sets a short title. Without it, the first line of the question is used.
 - `--context "..."` adds short background inline.
+
+## Choosing models and effort
+
+When the user asks for particular models or effort, pass them to `ask`. They apply to that
+question only, including when it is resumed later:
+
+```bash
+council ask "..." --model claude=sonnet,codex=gpt-6-sol --effort medium --background
+council ask "..." --effort codex=xhigh,claude=low --background
+```
+
+A bare value such as `--effort medium` applies to every member, and `member=value` sets one
+member. Effort levels are `low`, `medium`, `high`, `xhigh` and `max`. Leave out what the user
+didn't ask for: by default each CLI uses its own default model at `high` effort.
+
+Each CLI has its own model names, so look them up instead of guessing:
+
+- **claude:** an alias such as `opus`, `sonnet` or `haiku` for the latest model of that kind,
+  or a full ID such as `claude-opus-5-5`.
+- **codex:** a model slug, as `codex debug models` lists them (`"slug":"gpt-6.1-sol"`);
+  only those with `"visibility":"list"` are meant to be chosen.
+- **agy:** an ID from the first column of `agy models`. It runs Gemini and also some Claude
+  models. IDs such as `gemini-4-neon-high` already include the effort, so `--effort` doesn't
+  apply to them; to choose the effort separately, drop the suffix (`gemini-4-neon`).
+
+The models each member actually ran with are listed at the end of the decision, so check there
+that the choice took effect.
+
+Change `~/.config/ai-council/council.toml` instead only when the user wants a lasting change for
+every future question. Run `council config --init` first if the file doesn't exist.
 
 ## Rules
 
@@ -73,6 +104,6 @@ home folder. If your shell runs in a sandbox, run the council commands outside i
   confidence. It is for decisions where independent views and an argument help.
 - Don't run `resume` on a topic that `status` says is still running. The council refuses
   anyway.
-- Settings such as members, models, effort, rounds and the chair order are in
-  `~/.config/ai-council/council.toml`. Run `council config --init` to create that file.
-  Change it only when the user asks.
+- Lasting settings such as members, models, effort, rounds and the chair order are in
+  `~/.config/ai-council/council.toml`. Change that file only when the user asks for a lasting
+  change; for one question, use `--model` and `--effort`.

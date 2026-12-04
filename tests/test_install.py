@@ -53,6 +53,44 @@ class LocationsTest(unittest.TestCase):
         self.assertEqual(Path(run.server_command()).parent, Path(sys.executable).parent)
 
 
+class PerQuestionChoicesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = mock.patch.dict(os.environ, {"COUNCIL_HOME": self.tmp.name, "HOME": self.tmp.name})
+        self.env.start()
+        os.environ.pop("COUNCIL_DB", None)
+        self.saved = run.check_clis
+        run.check_clis = lambda members: None
+
+    def tearDown(self):
+        run.check_clis = self.saved
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def test_choices_apply_to_one_question_and_survive_a_resume(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            tid, cfg, _ = run.open_topic("Q?", models="claude=sonnet, agy=gemini-4-neon-low",
+                                         efforts="medium,codex=xhigh")
+        topic = db.get_topic(db.connect(), tid)
+        applied = run.with_topic_settings(run.load_config(), topic)["members"]
+        self.assertEqual((applied["claude"].model, applied["claude"].effort), ("sonnet", "medium"))
+        self.assertEqual((applied["codex"].model, applied["codex"].effort), ("", "xhigh"))
+        self.assertEqual(applied["agy"].model, "gemini-4-neon-low")
+        # The settings file is untouched, so the next question uses the usual models.
+        self.assertEqual(run.load_config()["members"]["claude"].model, "")
+
+    def test_agy_model_ids_that_name_an_effort_get_no_separate_effort(self):
+        def flags(model):
+            cmd = run.build_command(run.Member("agy", "agy", model, "high"), "p", Path("."), True, Path("x"))
+            return cmd[cmd.index("--model") + 1:] if "--model" in cmd else cmd[-2:]
+        self.assertEqual(flags("gemini-4-neon-low"), ["gemini-4-neon-low"])
+        self.assertEqual(flags("gemini-4-neon"), ["gemini-4-neon", "--effort", "high"])
+
+    def test_a_choice_for_someone_not_on_the_question_is_refused(self):
+        with self.assertRaises(SystemExit):
+            run.parse_choices("gemini=x", ["claude", "codex"], "model")
+
+
 class RunLockTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

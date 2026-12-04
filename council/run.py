@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import db
@@ -37,6 +37,8 @@ def server_command() -> str:
 # Who writes the decision, in order of preference: the next one takes over when the one
 # before is not on the topic or fails to record a decision.
 DEFAULT_CHAIR_ORDER = ["agy", "claude", "codex"]
+
+AGY_EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$")
 
 READONLY_CLAUDE_TOOLS = ["mcp__council__*", "Read", "Grep", "Glob", "WebSearch", "WebFetch"]
 
@@ -67,6 +69,47 @@ def load_config(path: Path | None = None) -> dict:
         n: Member(n, m.get("cli", n), m.get("model", ""), m.get("effort", "")) for n, m in members.items()
     }
     return cfg
+
+
+def parse_choices(text: str | None, names: list[str], what: str) -> dict[str, str]:
+    """Read a per-question choice: 'claude=sonnet,agy=gemini-4-neon-high', or a bare value
+    such as 'medium' that applies to every member."""
+    if not text:
+        return {}
+    choices = {}
+    for part in (p.strip() for p in text.split(",")):
+        if not part:
+            continue
+        name, sep, value = part.partition("=")
+        if not sep:
+            choices |= {n: part for n in names}
+            continue
+        name, value = name.strip(), value.strip()
+        if name not in names:
+            raise SystemExit(f"--{what} names '{name}', who is not on this question "
+                             f"(members: {', '.join(names)}).")
+        choices[name] = value
+    return choices
+
+
+def member_settings(models: dict[str, str], efforts: dict[str, str]) -> dict[str, dict[str, str]]:
+    out: dict[str, dict[str, str]] = {}
+    for key, chosen in (("model", models), ("effort", efforts)):
+        for name, value in chosen.items():
+            out.setdefault(name, {})[key] = value
+    return out
+
+
+def with_topic_settings(cfg: dict, topic) -> dict:
+    """The configuration with the models and efforts chosen for this topic applied."""
+    chosen = json.loads(topic["member_settings"] or "{}")
+    if not chosen:
+        return cfg
+    members = dict(cfg["members"])
+    for name, values in chosen.items():
+        if name in members:
+            members[name] = replace(members[name], **values)
+    return cfg | {"members": members}
 
 
 def log(msg: str):
@@ -123,7 +166,9 @@ def build_command(member: Member, prompt: str, workdir: Path, blind: bool, agy_l
                "--log-file", str(agy_log)]
         if member.model:
             cmd += ["--model", member.model]
-        if member.effort:
+        # IDs from `agy models` such as gemini-4-neon-low already carry the effort, and agy
+        # refuses a separate --effort with them; base names such as gemini-4-neon take one.
+        if member.effort and not AGY_EFFORT_SUFFIX.search(member.model):
             cmd += ["--effort", member.effort]
         return cmd
     raise ValueError(f"Member '{member.name}' uses an unknown CLI '{member.cli}' (claude, codex or agy).")
@@ -314,6 +359,7 @@ async def run_topic(tid: int, cfg: dict, workdir: Path, rounds: int | None = Non
 async def _run_topic(tid: int, cfg: dict, workdir: Path, rounds: int | None = None):
     conn = db.connect()
     topic = db.get_topic(conn, tid)
+    cfg = with_topic_settings(cfg, topic)
     members = [cfg["members"][n] for n in topic["members"].split(",") if n]
     check_clis(members)
     for m in members:
@@ -391,7 +437,8 @@ async def _run_topic(tid: int, cfg: dict, workdir: Path, rounds: int | None = No
 
 
 def open_topic(question: str, title: str = "", context: str = "", workdir: Path | None = None,
-               members: list[str] | None = None, chair: str | None = None) -> tuple[int, dict, Path]:
+               members: list[str] | None = None, chair: str | None = None,
+               models: str | None = None, efforts: str | None = None) -> tuple[int, dict, Path]:
     cfg = load_config()
     if chair:
         # The named chair goes first; the configured order still covers for it.
@@ -403,27 +450,31 @@ def open_topic(question: str, title: str = "", context: str = "", workdir: Path 
         raise SystemExit(f"Unknown member(s): {', '.join(unknown)}. Members are set in council.toml "
                          f"(yours: {config_path()}).")
     check_clis([cfg["members"][n] for n in names])
+    chosen = member_settings(parse_choices(models, names, "model"), parse_choices(efforts, names, "effort"))
     workdir = (workdir or Path.cwd()).resolve()
     context = f"Working directory: {workdir}" + (f"\n\n{context.strip()}" if context.strip() else "")
     conn = db.connect()
     title = title or (question.strip().splitlines()[0][:90])
     tid = db.create_topic(conn, title, question.strip(), names, "", context)
-    conn.execute("UPDATE topics SET chair=? WHERE id=?", (chair_order(cfg, names, tid)[0], tid))
+    conn.execute("UPDATE topics SET chair=?, member_settings=? WHERE id=?",
+                 (chair_order(cfg, names, tid)[0], json.dumps(chosen) if chosen else "", tid))
     log(f"Opened topic #{tid}: {title}")
     return tid, cfg, workdir
 
 
 def ask(question: str, title: str = "", context: str = "", workdir: Path | None = None,
-        members: list[str] | None = None, chair: str | None = None, rounds: int | None = None) -> int:
-    tid, cfg, workdir = open_topic(question, title, context, workdir, members, chair)
+        members: list[str] | None = None, chair: str | None = None, rounds: int | None = None,
+        models: str | None = None, efforts: str | None = None) -> int:
+    tid, cfg, workdir = open_topic(question, title, context, workdir, members, chair, models, efforts)
     asyncio.run(run_topic(tid, cfg, workdir, rounds))
     return tid
 
 
 def ask_in_background(question: str, title: str = "", context: str = "", workdir: Path | None = None,
                       members: list[str] | None = None, chair: str | None = None,
-                      rounds: int | None = None) -> tuple[int, Path]:
-    tid, _, workdir = open_topic(question, title, context, workdir, members, chair)
+                      rounds: int | None = None, models: str | None = None,
+                      efforts: str | None = None) -> tuple[int, Path]:
+    tid, _, workdir = open_topic(question, title, context, workdir, members, chair, models, efforts)
     return tid, start_in_background(tid, workdir, rounds)
 
 

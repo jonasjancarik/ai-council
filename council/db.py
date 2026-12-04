@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS topics (
     chair TEXT NOT NULL DEFAULT '',
     current_round INTEGER NOT NULL DEFAULT 0,
     label_order TEXT NOT NULL DEFAULT '',
+    member_settings TEXT NOT NULL DEFAULT '',
     created_by TEXT NOT NULL DEFAULT 'human',
     created_at REAL NOT NULL
 );
@@ -124,6 +125,8 @@ def _migrate(conn):
     for col, ddl in (
         ("current_round", "INTEGER NOT NULL DEFAULT 0"),
         ("label_order", "TEXT NOT NULL DEFAULT ''"),
+        # Models and efforts chosen for this one question (JSON), over council.toml.
+        ("member_settings", "TEXT NOT NULL DEFAULT ''"),
     ):
         if col not in have:
             try:

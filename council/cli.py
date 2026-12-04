@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -53,6 +54,10 @@ def status_text(conn, tid: int) -> str:
     if topic["phase"] == "discussion":
         line += f", round {topic['current_round']}"
     line += f" · {db.visible_post_count(conn, topic, None)} posts so far"
+    if topic["member_settings"]:
+        chosen = json.loads(topic["member_settings"])
+        line += "\nChosen for this question: " + "; ".join(
+            f"{name} " + ", ".join(f"{k} {v}" for k, v in vals.items()) for name, vals in chosen.items())
     if topic["phase"] == "closed":
         return line + f"\nRead the decision with: council wait {tid}"
     if pid := run.running_pid(tid):
@@ -116,6 +121,11 @@ def main(argv=None):
     a.add_argument("--members", help="comma-separated subset of members, e.g. claude,codex")
     a.add_argument("--chair", help="member who should write the decision; the chair order in council.toml covers for it")
     a.add_argument("--rounds", type=int, help="discussion rounds (default from council.toml)")
+    a.add_argument("--model", metavar="CHOICES",
+                   help="models for this question only, e.g. claude=sonnet,agy=gemini-4-neon-high")
+    a.add_argument("--effort", metavar="CHOICES",
+                   help="thinking effort for this question only: one level for everyone (medium) "
+                        "or per member (codex=xhigh,claude=low)")
     a.add_argument("--background", action="store_true",
                    help="start the run and return at once with the topic number; follow it with `wait`")
 
@@ -161,13 +171,14 @@ def main(argv=None):
         members = [m.strip() for m in args.members.split(",")] if args.members else None
         if args.background:
             tid, out = run.ask_in_background(question, args.title, context, args.cwd, members,
-                                              args.chair, args.rounds)
+                                              args.chair, args.rounds, args.model, args.effort)
             print(f"Topic #{tid} is running in the background. It usually takes 5 to 20 minutes.\n"
                   f"Wait for the decision: council wait {tid}\n"
                   f"Check progress:        council status {tid}\n"
                   f"Progress log:          {out}")
             return
-        tid = run.ask(question, args.title, context, args.cwd, members, args.chair, args.rounds)
+        tid = run.ask(question, args.title, context, args.cwd, members, args.chair, args.rounds,
+                      args.model, args.effort)
         print()
         print(topic_markdown(db.connect(), tid))
     elif args.cmd == "resume":
