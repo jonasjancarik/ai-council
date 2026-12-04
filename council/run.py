@@ -1,0 +1,371 @@
+"""Orchestrator: runs a topic through its phases by waking each member's CLI when there is
+something for it to do. Members never talk to each other directly, only through the board."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import db
+
+CONFIG = db.ROOT / "council.toml"
+SERVER = db.ROOT / ".venv" / "bin" / "council-mcp"
+
+READONLY_CLAUDE_TOOLS = ["mcp__council__*", "Read", "Grep", "Glob", "WebSearch", "WebFetch"]
+
+
+@dataclass
+class Member:
+    name: str
+    cli: str
+    model: str = ""
+    effort: str = ""
+
+
+def load_config(path: Path = CONFIG) -> dict:
+    cfg = tomllib.loads(path.read_text()) if path.exists() else {}
+    cfg.setdefault("rounds", 2)
+    cfg.setdefault("chair", "rotate")
+    cfg.setdefault("blind", True)
+    cfg.setdefault("timeout_minutes", 15)
+    members = cfg.get("members") or {
+        "claude": {"cli": "claude"},
+        "codex": {"cli": "codex"},
+        "agy": {"cli": "agy"},
+    }
+    cfg["members"] = {
+        n: Member(n, m.get("cli", n), m.get("model", ""), m.get("effort", "")) for n, m in members.items()
+    }
+    return cfg
+
+
+def log(msg: str):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+# ---------- launching one member ----------
+
+def server_args(member: Member, blind: bool) -> list[str]:
+    args = ["--agent", member.name, "--db", str(db.db_path())]
+    return args if blind else args + ["--no-blind"]
+
+
+def ensure_agy_registered(member: Member, blind: bool):
+    """agy only reads MCP servers from its own config, so register (or update) the board there."""
+    cmd = ["agy", "mcp", "add", "council", str(SERVER), *server_args(member, blind)]
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+
+def build_command(member: Member, prompt: str, workdir: Path, blind: bool, agy_log: Path) -> list[str]:
+    srv = [str(SERVER), *server_args(member, blind)]
+    if member.cli == "claude":
+        mcp = {"mcpServers": {"council": {"command": srv[0], "args": srv[1:]}}}
+        cmd = [
+            "claude", "-p", prompt,
+            "--mcp-config", json.dumps(mcp), "--strict-mcp-config",
+            "--allowedTools", *READONLY_CLAUDE_TOOLS,
+            "--disallowedTools", "Bash", "Edit", "Write", "NotebookEdit",
+            "--permission-prompts", "none",
+            # stream-json reports the model actually used (and any fallback model).
+            "--output-format", "stream-json", "--verbose",
+        ]
+        if member.model:
+            cmd += ["--model", member.model]
+        if member.effort:
+            cmd += ["--effort", member.effort]
+        return cmd
+    if member.cli == "codex":
+        cmd = [
+            "codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-C", str(workdir),
+            "-c", f"mcp_servers.council.command={json.dumps(srv[0])}",
+            "-c", f"mcp_servers.council.args={json.dumps(srv[1:])}",
+            "-c", 'mcp_servers.council.default_tools_approval_mode="approve"',
+        ]
+        if member.model:
+            cmd += ["-m", member.model]
+        if member.effort:
+            cmd += ["-c", f"model_reasoning_effort={json.dumps(member.effort)}"]
+        return cmd + [prompt]
+    if member.cli == "agy":
+        settings = {"permissions": {"allow": ["mcp(council/*)", "read_file(*)"]}}
+        # The model label agy really used is only written to its log.
+        cmd = ["agy", "-p", prompt, "--settings", json.dumps(settings), "--sandbox",
+               "--log-file", str(agy_log)]
+        if member.model:
+            cmd += ["--model", member.model]
+        if member.effort:
+            cmd += ["--effort", member.effort]
+        return cmd
+    raise ValueError(f"Member '{member.name}' uses an unknown CLI '{member.cli}' (claude, codex or agy).")
+
+
+def reported_model(member: Member, logfile: Path, agy_log: Path) -> tuple[str, str, int | None]:
+    """What the CLI says it actually ran: (model, effort, tokens). Empty when it does not say."""
+    text = logfile.read_text(errors="replace") if logfile.exists() else ""
+    model = effort = ""
+    tokens = None
+    if member.cli == "claude":
+        main, models = "", []
+        for line in text.splitlines():
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if ev.get("type") == "system" and ev.get("subtype") == "init":
+                main = main or ev.get("model", "")
+            elif ev.get("type") == "result":
+                usage = ev.get("modelUsage") or {}
+                models += list(usage)
+                tokens = sum(u.get("inputTokens", 0) + u.get("outputTokens", 0)
+                             + u.get("cacheReadInputTokens", 0) + u.get("cacheCreationInputTokens", 0)
+                             for u in usage.values()) or None
+        # Claude Code also uses a small model for side jobs such as summarising fetched pages.
+        helpers = [m for m in dict.fromkeys(models) if m and m != main]
+        model = (main or (helpers.pop(0) if helpers else "")) + "".join(f" + {h} (helper)" for h in helpers)
+    elif member.cli == "codex":
+        if m := re.search(r"^model: (.+)$", text, re.M):
+            model = m.group(1).strip()
+        if m := re.search(r"^reasoning effort: (.+)$", text, re.M):
+            effort = m.group(1).strip()
+        if m := re.search(r"^tokens used\s*\n([\d,]+)", text, re.M):
+            tokens = int(m.group(1).replace(",", ""))
+    elif member.cli == "agy":
+        log_text = agy_log.read_text(errors="replace") if agy_log.exists() else ""
+        labels = re.findall(r'selected model override to backend: label="([^"]+)"', log_text)
+        if labels:
+            model = labels[-1]
+            if m := re.search(r"\(([^)]+)\)\s*$", model):
+                effort = m.group(1).lower()
+    return model, effort, tokens
+
+
+async def wake(member: Member, prompt: str, workdir: Path, logfile: Path, cfg: dict,
+               tid: int, step: str, round_: int) -> bool:
+    agy_log = logfile.with_suffix(".agy.log")
+    cmd = build_command(member, prompt, workdir, cfg["blind"], agy_log)
+    logfile.parent.mkdir(parents=True, exist_ok=True)
+    started = time.time()
+    exit_code = None
+    with logfile.open("w") as out:
+        out.write("$ " + " ".join(cmd[:3]) + " …\n\n" + prompt + "\n\n---\n")
+        out.flush()
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, cwd=workdir, stdout=out, stderr=asyncio.subprocess.STDOUT, stdin=asyncio.subprocess.DEVNULL
+        )
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=cfg["timeout_minutes"] * 60)
+            exit_code = proc.returncode
+        except TimeoutError:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=10)
+            except TimeoutError:
+                proc.kill()
+    secs = time.time() - started
+    model, effort, tokens = reported_model(member, logfile, agy_log)
+    db.record_run(
+        db.connect(), tid, member.name, step, round_, member.cli,
+        model or member.model, model != "",
+        effort or member.effort, effort != "",
+        started, secs, exit_code, tokens, str(logfile.relative_to(db.ROOT)),
+    )
+    what = f"{model or member.model or 'default model'}, {effort or member.effort or 'default'} effort"
+    if exit_code is None:
+        log(f"  {member.name} ({what}): stopped after {cfg['timeout_minutes']} min")
+        return False
+    if exit_code != 0:
+        log(f"  {member.name} ({what}): exited with code {exit_code} after {int(secs)}s (see {logfile})")
+        return False
+    log(f"  {member.name} ({what}): done in {int(secs)}s")
+    return True
+
+
+# ---------- prompts ----------
+
+def preamble(member: Member, n: int) -> str:
+    return (
+        f"You are a member of an AI council with {n} members. The other members are different AI "
+        "models working in separate sessions. You reach each other only through the council board, "
+        "which you use with the council MCP tools (read_topic, read_post, search, publish, vote, "
+        "resolve, list_topics). Posts are anonymous: members appear as 'Member A', 'Member B' and so on.\n"
+        "Work read-only: you may read files in the working directory and look things up on the web, "
+        "but do not change anything. Think for yourself and agree only when the evidence supports it. "
+        "Your final reply in this session is not read by anyone; only what you put on the board counts.\n\n"
+    )
+
+
+def prompt_independent(member, n, tid):
+    return preamble(member, n) + (
+        f"Topic #{tid} is collecting independent answers.\n"
+        f"1. Call read_topic({tid}) to read the question.\n"
+        "2. Call search with a few keywords to find earlier council findings on related questions.\n"
+        "3. Investigate as much as the question deserves.\n"
+        f"4. Publish exactly one post of type 'proposal' to topic {tid}: your answer first, then your "
+        "reasoning, the assumptions it rests on, what evidence would change your mind, and your "
+        "confidence. If you build on earlier posts, list their numbers in references.\n"
+        "Then stop."
+    )
+
+
+def prompt_discussion(member, n, tid, rnd, rounds):
+    last = (
+        " This is the last round: if your position has changed, publish a 'revision' that states "
+        "your current answer and cites what changed your mind."
+        if rnd == rounds
+        else ""
+    )
+    return preamble(member, n) + (
+        f"Topic #{tid} is in discussion, round {rnd} of {rounds}.{last}\n"
+        f"1. Call read_topic({tid}, only_unread=true) to see what the other members posted since you "
+        "last looked. Read the whole topic or single posts if you need more context.\n"
+        "2. Respond only where you add something: an 'objection' to a specific claim, 'evidence', a "
+        "'question', an 'answer' to a question about your posts, or a 'revision' of your position. "
+        "Cite the posts you respond to in references. One point per post.\n"
+        "3. Vote support or oppose, with a one-sentence rationale, on the other members' proposals "
+        "and on any post you have checked.\n"
+        "4. If you have nothing new to add, publish nothing. Do not post summaries or agreement.\n"
+        "Then stop."
+    )
+
+
+def prompt_decision(member, n, tid):
+    return preamble(member, n) + (
+        f"You chair topic #{tid}, and the discussion is over.\n"
+        f"1. Call read_topic({tid}) to read the whole thread, including votes.\n"
+        f"2. Call resolve({tid}, decision, references, dissent).\n"
+        "Write the decision for the person who asked: lead with the answer, then the reasoning, "
+        "where the members agreed, and how strong the support was. Cite the posts it rests on in "
+        "references. Put disagreement that was not settled in dissent, naming members by their "
+        "labels; do not invent consensus. Do not favour your own proposal over better-supported ones.\n"
+        "Then stop."
+    )
+
+
+# ---------- phases ----------
+
+def pick_chair(cfg, members: list[Member], tid: int) -> str:
+    if cfg["chair"] != "rotate":
+        if cfg["chair"] not in {m.name for m in members}:
+            raise SystemExit(f"The chair '{cfg['chair']}' is not one of the members.")
+        return cfg["chair"]
+    return members[(tid - 1) % len(members)].name
+
+
+def check_clis(members: list[Member]):
+    missing = [m.cli for m in members if not shutil.which(m.cli)]
+    if missing:
+        raise SystemExit(f"These CLIs are not installed: {', '.join(missing)}")
+    if not SERVER.exists():
+        raise SystemExit("The board server is not installed yet. Run `uv sync` in the council folder.")
+
+
+async def run_topic(tid: int, cfg: dict, workdir: Path, rounds: int | None = None):
+    conn = db.connect()
+    topic = db.get_topic(conn, tid)
+    members = [cfg["members"][n] for n in topic["members"].split(",") if n]
+    check_clis(members)
+    for m in members:
+        if m.cli == "agy":
+            ensure_agy_registered(m, cfg["blind"])
+    rounds = cfg["rounds"] if rounds is None else rounds
+    n = len(members)
+    runs = db.ROOT / "data" / "runs" / f"topic-{tid}"
+
+    if topic["phase"] == "independent":
+        todo = [
+            m for m in members
+            if not conn.execute(
+                "SELECT 1 FROM posts WHERE topic_id=? AND author=? AND type='proposal'", (tid, m.name)
+            ).fetchone()
+        ]
+        log(f"Topic #{tid}: collecting independent answers from {', '.join(m.name for m in todo)}")
+        await asyncio.gather(*(
+            wake(m, prompt_independent(m, n, tid), workdir, runs / f"0-proposal-{m.name}.log", cfg,
+                 tid, "proposal", 0)
+            for m in todo
+        ))
+        authors = {r[0] for r in conn.execute(
+            "SELECT author FROM posts WHERE topic_id=? AND type='proposal'", (tid,))}
+        absent = [m.name for m in members if m.name not in authors]
+        if absent:
+            log(f"  no proposal from: {', '.join(absent)}")
+        if len(authors) < 2:
+            raise SystemExit(f"Topic #{tid}: fewer than two members answered; stopping. Logs: {runs}")
+        db.set_phase(conn, tid, "discussion")
+
+    topic = db.get_topic(conn, tid)
+    if topic["phase"] == "discussion":
+        done_rounds = conn.execute("SELECT COALESCE(MAX(round),0) FROM posts WHERE topic_id=?", (tid,)).fetchone()[0]
+        for rnd in range(done_rounds + 1, rounds + 1):
+            active = [m for m in members if db.unseen_count(conn, tid, m.name) > 0]
+            if not active:
+                log(f"Round {rnd}: nothing new for anyone to read; ending the discussion")
+                break
+            before = conn.execute("SELECT MAX(id) FROM posts WHERE topic_id=?", (tid,)).fetchone()[0]
+            log(f"Round {rnd}/{rounds}: waking {', '.join(m.name for m in active)}")
+            await asyncio.gather(*(
+                wake(m, prompt_discussion(m, n, tid, rnd, rounds), workdir,
+                     runs / f"{rnd}-discussion-{m.name}.log", cfg, tid, "discussion", rnd)
+                for m in active
+            ))
+            conn.execute("UPDATE posts SET round=? WHERE topic_id=? AND id>?", (rnd, tid, before))
+            new = conn.execute("SELECT COUNT(*) FROM posts WHERE topic_id=? AND id>?", (tid, before)).fetchone()[0]
+            log(f"  {new} new post(s)")
+            if new == 0:
+                break
+        db.set_phase(conn, tid, "decision")
+
+    topic = db.get_topic(conn, tid)
+    if topic["phase"] == "decision":
+        chair = cfg["members"][topic["chair"]]
+        for attempt in (1, 2):
+            log(f"Decision: {chair.name} is writing it" + (" (second try)" if attempt == 2 else ""))
+            await wake(chair, prompt_decision(chair, n, tid), workdir, runs / f"decision-{attempt}.log", cfg,
+                       tid, "decision", 0)
+            if db.get_topic(conn, tid)["phase"] == "closed":
+                break
+        else:
+            raise SystemExit(f"Topic #{tid}: the chair did not record a decision. Logs: {runs}")
+    log(f"Topic #{tid} is decided.")
+
+
+def ask(question: str, title: str = "", context: str = "", workdir: Path | None = None,
+        members: list[str] | None = None, chair: str | None = None, rounds: int | None = None) -> int:
+    cfg = load_config()
+    if chair:
+        cfg["chair"] = chair
+    names = members or list(cfg["members"])
+    unknown = [m for m in names if m not in cfg["members"]]
+    if unknown:
+        raise SystemExit(f"Unknown member(s): {', '.join(unknown)}. Members are set in council.toml.")
+    workdir = (workdir or Path.cwd()).resolve()
+    if workdir != db.ROOT and not context:
+        context = f"Working directory: {workdir}"
+    conn = db.connect()
+    title = title or (question.strip().splitlines()[0][:90])
+    tid = db.create_topic(conn, title, question.strip(), names, "", context)
+    conn.execute("UPDATE topics SET chair=? WHERE id=?",
+                 (pick_chair(cfg, [cfg["members"][n] for n in names], tid), tid))
+    log(f"Opened topic #{tid}: {title}")
+    asyncio.run(run_topic(tid, cfg, workdir, rounds))
+    return tid
+
+
+def resume(tid: int, workdir: Path | None = None, rounds: int | None = None):
+    cfg = load_config()
+    asyncio.run(run_topic(tid, cfg, (workdir or Path.cwd()).resolve(), rounds))
+
+
+if __name__ == "__main__":
+    sys.exit("Use the `council` command.")

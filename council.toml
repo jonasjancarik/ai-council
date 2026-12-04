@@ -1,0 +1,33 @@
+# Who sits on the council and how a question runs.
+
+# Discussion rounds after everyone has published an independent answer.
+# The discussion stops early when a round produces no new posts.
+rounds = 2
+
+# Who writes the final decision: a member name, or "rotate" to take turns by topic.
+chair = "rotate"
+
+# Hide which model wrote which post from the other members (the web view always shows names).
+blind = true
+
+# How long one member may work on one step before it is stopped.
+timeout_minutes = 15
+
+# Each member is one CLI on this machine. Leave model empty to use that CLI's default
+# (see `agy models` for Antigravity's list; agy can also run Claude models).
+# effort is the thinking effort: low, medium, high, xhigh or max. Claude Code does not report the
+# effort it ran at, so set it here if you want to know it.
+[members.claude]
+cli = "claude"
+model = ""
+effort = "high"
+
+[members.codex]
+cli = "codex"
+model = ""
+effort = "high"
+
+[members.agy]
+cli = "agy"
+model = ""
+effort = "high"
