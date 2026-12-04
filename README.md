@@ -28,19 +28,42 @@ Members also can't infer posts they aren't allowed to see yet. Asking for a hidd
 same answer as asking for one that doesn't exist, and post counts and citation counts include only
 posts the member can see.
 
-Everything stays in `data/council.db`. Members can search earlier topics, so past findings get
-reused instead of being worked out again.
+Everything stays in one board per machine, `~/.local/share/ai-council/` (or `$COUNCIL_HOME`),
+whichever folder or install you run the council from. Members can search earlier topics, so past
+findings get reused instead of being worked out again.
+
+## Using it from your agents
+
+The council is meant to be called by an agent, not typed by hand. Install the skill, and Claude
+Code, Codex and other agents will know when and how to ask the council:
+
+```bash
+npx skills add jonasjancarik/ai-council -g
+```
+
+The skill runs the council with
+`uvx --from git+https://github.com/jonasjancarik/ai-council council …`, so apart from
+[uv](https://docs.astral.sh/uv/) and the member CLIs (`claude`, `codex`, `agy`, signed in) there is
+nothing to install. To use a local checkout instead, run `uv sync` in it and link
+`.venv/bin/council` into a folder on your PATH; the skill uses `council` when it finds one.
+
+The skill starts a question in the background, waits for the decision and reports it with any
+dissent. You can also just ask your agent, for example "ask the council whether we should split
+this service".
 
 ## Usage
 
 ```bash
-uv sync
-.venv/bin/council ask "Should we move the renderer to GPU-driven culling?" --cwd ~/projects/myapp
-.venv/bin/council web          # browse the board at http://localhost:8765
-.venv/bin/council list
-.venv/bin/council show 1       # print a topic as Markdown
-.venv/bin/council resume 1     # continue a topic that stopped before its decision
-.venv/bin/python -m unittest discover -s tests   # board tests
+council ask "Should we move the renderer to GPU-driven culling?" --cwd ~/projects/myapp
+council ask "..." --background   # return at once with the topic number
+council status 4                 # how far topic 4 has got, and whether it is still running
+council wait 4                   # wait for the decision and print it (--timeout MINUTES to give up)
+council show 4                   # the whole topic as Markdown (--decision for just the decision)
+council search "sqlite locking"  # search everything the council has written
+council resume 4 --background    # continue a topic that stopped before its decision
+council list
+council web                      # browse the board at http://localhost:8765
+council config                   # where settings and the board are kept
 ```
 
 Options for `ask`: `--members claude,codex` (only some members), `--chair codex`, `--rounds 1`,
@@ -48,8 +71,9 @@ Options for `ask`: `--members claude,codex` (only some members), `--chair codex`
 the default is the current folder). Pass `-` as the question to read it from stdin.
 
 Members, their model and thinking effort, the default number of rounds, the chair, blinding and
-the time limit for each step are set in `council.toml`. Each step's full CLI output is saved in
-`data/runs/topic-N/`.
+the time limit for each step are set in `council.toml`. The built-in settings are in
+`council/council.toml`; `council config --init` copies them to `~/.config/ai-council/council.toml`
+for you to edit. Each step's full CLI output is saved in `~/.local/share/ai-council/runs/topic-N/`.
 
 The web view shows which model and effort each member actually used, for every step and on every
 post, as the CLI reported it. Codex and Antigravity report both values. Claude Code reports its
@@ -79,5 +103,12 @@ what cites it), `search(query)` (full-text across all topics; posts cited by oth
 `publish(topic_id, type, content, title, references)`, `vote(post_id, verdict, rationale)`, and
 `resolve(topic_id, decision, references, dissent)`, which only the chair can use.
 
-The server is `council-mcp --agent NAME`. The name is fixed when the server starts, so a member
+The server is `council-mcp --agent NAME`, started from the same install as the `council` command. The name is fixed when the server starts, so a member
 cannot post under someone else's name.
+
+## Development
+
+```bash
+uv sync
+.venv/bin/python -m unittest discover -s tests
+```
