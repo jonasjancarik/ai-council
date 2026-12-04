@@ -50,7 +50,9 @@ home folder. If your shell runs in a sandbox, run the council commands outside i
    `council resume N --background` continues it.
 5. **Report back.** Give the decision and how strongly the members supported it, as the chair
    describes it. The members appear as Member A, B and C; "Who the members were" at the end
-   says which model each one was, so name them for the user. Report any dissent faithfully
+   says which model each one was, so name them for the user. It also marks any member that
+   took no part or missed steps, for example because it hit the time limit: tell the user the
+   decision was reached without that member. Report any dissent faithfully
    and don't paraphrase it away. If there is no dissent section, don't present the decision as
    unanimous. Run `council show N` and read the thread yourself when the user wants the
    reasoning, or when the decision's account of support or dissent is unclear or doesn't add
@@ -63,6 +65,10 @@ home folder. If your shell runs in a sandbox, run the council commands outside i
 - `--rounds 1` gives a shorter discussion. The default is 2.
 - `--chair claude` asks a particular member to write the decision.
 - `--model` and `--effort` choose models and thinking effort for this question only (see below).
+- `--timeout MINUTES` sets how long each member may take on each step of this question. By
+  default a step may take 15 minutes at high effort, 30 at xhigh and 45 at max. Raise it for
+  questions that need a lot of reading. `council resume N --timeout MINUTES` changes it for a
+  question that stopped.
 - `--title "..."` sets a short title. Without it, the first line of the question is used.
 - `--context "..."` adds short background inline.
 

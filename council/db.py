@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS topics (
     current_round INTEGER NOT NULL DEFAULT 0,
     label_order TEXT NOT NULL DEFAULT '',
     member_settings TEXT NOT NULL DEFAULT '',
+    timeout_minutes REAL,
     created_by TEXT NOT NULL DEFAULT 'human',
     created_at REAL NOT NULL
 );
@@ -127,6 +128,8 @@ def _migrate(conn):
         ("label_order", "TEXT NOT NULL DEFAULT ''"),
         # Models and efforts chosen for this one question (JSON), over council.toml.
         ("member_settings", "TEXT NOT NULL DEFAULT ''"),
+        # A time limit chosen for this one question, in minutes, for every step.
+        ("timeout_minutes", "REAL"),
     ):
         if col not in have:
             try:
@@ -427,6 +430,38 @@ def run_for_post(conn, post):
         " ORDER BY started_at DESC LIMIT 1",
         (post["topic_id"], post["author"], post["created_at"]),
     ).fetchone()
+
+
+def participation(conn, topic_id) -> dict[str, dict]:
+    """For each member of a topic: how many posts it wrote and which steps it missed, so a
+    decision reached without one of the members says so. {name: {"posts": n, "missed": [...]}}"""
+    topic = get_topic(conn, topic_id)
+    out = {m: {"posts": 0, "missed": []} for m in topic["members"].split(",") if m}
+    for r in conn.execute("SELECT author, COUNT(*) FROM posts WHERE topic_id=? AND type!='decision'"
+                          " GROUP BY author", (topic_id,)):
+        out.setdefault(r[0], {"posts": 0, "missed": []})["posts"] = r[1]
+    for r in topic_runs(conn, topic_id):
+        if r["exit_code"] == 0:
+            continue
+        step = {"proposal": "on its answer", "discussion": f"in round {r['round']}",
+                "decision": "while writing the decision"}.get(r["step"], r["step"])
+        why = "hit the time limit" if r["exit_code"] is None else "failed"
+        out.setdefault(r["member"], {"posts": 0, "missed": []})["missed"].append((step, why))
+    return out
+
+
+def participation_note(info: dict) -> str:
+    """'took no part: hit the time limit on its answer and in round 1', or '' if nothing was missed."""
+    if not info["missed"] and info["posts"]:
+        return ""
+    by_why: dict[str, list[str]] = {}
+    for step, why in info["missed"]:
+        by_why.setdefault(why, []).append(step)
+    parts = [f"{why} {' and '.join(steps) if len(steps) < 3 else ', '.join(steps[:-1]) + ' and ' + steps[-1]}"
+             for why, steps in by_why.items()]
+    if not info["posts"]:
+        return "took no part" + (": " + "; ".join(parts) if parts else "")
+    return "missed steps: " + "; ".join(parts)
 
 
 def describe_run(run) -> str:

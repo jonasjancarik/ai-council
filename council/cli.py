@@ -23,9 +23,15 @@ def label_key(conn, tid: int) -> list[str]:
     models: dict[str, set] = {}
     for r in db.topic_runs(conn, tid):
         models.setdefault(r["member"], set()).add(db.describe_run(r))
+    taking_part = db.participation(conn, tid)
     labels = sorted(db.labels(conn, tid).items(), key=lambda kv: kv[1])
-    return [f"- {label} = {name}" + (f" ({'; '.join(sorted(models[name]))})" if name in models else "")
-            for name, label in labels]
+    out = []
+    for name, label in labels:
+        line = f"- {label} = {name}" + (f" ({'; '.join(sorted(models[name]))})" if name in models else "")
+        if name in taking_part and (note := db.participation_note(taking_part[name])):
+            line += f" — **{note}**"
+        out.append(line)
+    return out
 
 
 def decision_markdown(conn, tid: int) -> str:
@@ -39,6 +45,9 @@ def decision_markdown(conn, tid: int) -> str:
         "", "## Question", "", topic["question"],
         "", "## Decision", "", decision["content"] if decision else "(no decision yet)",
     ]
+    absent = [n for n, i in db.participation(conn, tid).items() if not i["posts"]]
+    if absent:
+        out += ["", f"_Reached without {', '.join(absent)}, which took no part (see below)._"]
     if decision and "## Dissent" not in decision["content"]:
         out += ["", "_The chair recorded no separate dissent. That does not prove the members all agreed._"]
     out += ["", "## Who the members were", "", *label_key(conn, tid),
@@ -54,6 +63,8 @@ def status_text(conn, tid: int) -> str:
     if topic["phase"] == "discussion":
         line += f", round {topic['current_round']}"
     line += f" · {db.visible_post_count(conn, topic, None)} posts so far"
+    if topic["timeout_minutes"]:
+        line += f"\nTime limit for each step: {topic['timeout_minutes']:g} min"
     if topic["member_settings"]:
         chosen = json.loads(topic["member_settings"])
         line += "\nChosen for this question: " + "; ".join(
@@ -126,6 +137,9 @@ def main(argv=None):
     a.add_argument("--effort", metavar="CHOICES",
                    help="thinking effort for this question only: one level for everyone (medium) "
                         "or per member (codex=xhigh,claude=low)")
+    a.add_argument("--timeout", type=float, metavar="MINUTES",
+                   help="how long each member may take on each step of this question (default: "
+                        "timeout_minutes from council.toml, doubled at xhigh effort and tripled at max)")
     a.add_argument("--background", action="store_true",
                    help="start the run and return at once with the topic number; follow it with `wait`")
 
@@ -133,6 +147,8 @@ def main(argv=None):
     r.add_argument("topic", type=int)
     r.add_argument("--cwd", type=Path)
     r.add_argument("--rounds", type=int)
+    r.add_argument("--timeout", type=float, metavar="MINUTES",
+                   help="a new time limit for each step of this question")
     r.add_argument("--background", action="store_true", help="run it in a separate process")
 
     st = sub.add_parser("status", help="say how far a topic has got and whether it is still running")
@@ -171,19 +187,24 @@ def main(argv=None):
         members = [m.strip() for m in args.members.split(",")] if args.members else None
         if args.background:
             tid, out = run.ask_in_background(question, args.title, context, args.cwd, members,
-                                              args.chair, args.rounds, args.model, args.effort)
+                                              args.chair, args.rounds, args.model, args.effort,
+                                              args.timeout)
             print(f"Topic #{tid} is running in the background. It usually takes 5 to 20 minutes.\n"
                   f"Wait for the decision: council wait {tid}\n"
                   f"Check progress:        council status {tid}\n"
                   f"Progress log:          {out}")
             return
         tid = run.ask(question, args.title, context, args.cwd, members, args.chair, args.rounds,
-                      args.model, args.effort)
+                      args.model, args.effort, args.timeout)
         print()
         print(topic_markdown(db.connect(), tid))
     elif args.cmd == "resume":
         from . import run
 
+        if pid := run.running_pid(args.topic):
+            sys.exit(f"Topic #{args.topic} is already running (process {pid}). Follow it with: "
+                     f"council wait {args.topic}")
+        run.set_timeout(args.topic, args.timeout)
         if args.background:
             run.start_in_background(args.topic, (args.cwd or Path.cwd()).resolve(), args.rounds)
             print(f"Topic #{args.topic} continues in the background. Wait for it: council wait {args.topic}")

@@ -16,7 +16,9 @@ chair = ["agy", "claude", "codex"]
 # Hide which model wrote which post from the other members (the web view always shows names).
 blind = true
 
-# How long one member may work on one step before it is stopped.
+# How long one member may work on one step before it is stopped, at high effort or below.
+# A member gets twice as long at xhigh and three times as long at max.
+# `council ask --timeout MINUTES` sets one limit for every step of a single question instead.
 timeout_minutes = 15
 
 # Each member is one CLI on this machine. Leave model empty to use that CLI's default

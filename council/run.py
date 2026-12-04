@@ -101,15 +101,24 @@ def member_settings(models: dict[str, str], efforts: dict[str, str]) -> dict[str
 
 
 def with_topic_settings(cfg: dict, topic) -> dict:
-    """The configuration with the models and efforts chosen for this topic applied."""
+    """The configuration with the models, efforts and time limit chosen for this topic applied."""
     chosen = json.loads(topic["member_settings"] or "{}")
-    if not chosen:
-        return cfg
     members = dict(cfg["members"])
     for name, values in chosen.items():
         if name in members:
             members[name] = replace(members[name], **values)
-    return cfg | {"members": members}
+    return cfg | {"members": members, "topic_timeout": topic["timeout_minutes"]}
+
+
+# Thinking harder takes longer: timeout_minutes is the limit at high effort or below.
+EFFORT_TIME = {"xhigh": 2, "max": 3}
+
+
+def step_limit(cfg: dict, member: Member) -> float:
+    """Minutes one member may work on one step before it is stopped."""
+    if cfg.get("topic_timeout"):
+        return float(cfg["topic_timeout"])
+    return float(cfg["timeout_minutes"]) * EFFORT_TIME.get(member.effort, 1)
 
 
 def log(msg: str):
@@ -231,7 +240,7 @@ async def wake(member: Member, prompt: str, workdir: Path, logfile: Path, cfg: d
             *cmd, cwd=workdir, stdout=out, stderr=asyncio.subprocess.STDOUT, stdin=asyncio.subprocess.DEVNULL
         )
         try:
-            await asyncio.wait_for(proc.wait(), timeout=cfg["timeout_minutes"] * 60)
+            await asyncio.wait_for(proc.wait(), timeout=step_limit(cfg, member) * 60)
             exit_code = proc.returncode
         except TimeoutError:
             proc.terminate()
@@ -250,7 +259,7 @@ async def wake(member: Member, prompt: str, workdir: Path, logfile: Path, cfg: d
     )
     what = f"{model or member.model or 'default model'}, {effort or member.effort or 'default'} effort"
     if exit_code is None:
-        log(f"  {member.name} ({what}): stopped after {cfg['timeout_minutes']} min")
+        log(f"  {member.name} ({what}): stopped at the {step_limit(cfg, member):g}-minute limit")
         return False
     if exit_code != 0:
         log(f"  {member.name} ({what}): exited with code {exit_code} after {int(secs)}s (see {logfile})")
@@ -422,6 +431,14 @@ async def _run_topic(tid: int, cfg: dict, workdir: Path, rounds: int | None = No
     topic = db.get_topic(conn, tid)
     if topic["phase"] == "decision":
         order = chair_order(cfg, [m.name for m in members], tid, first=topic["chair"])
+        # A member that posted nothing has probably been timing out or failing all along;
+        # let one that took part write the decision, and keep the silent one as a last resort.
+        posted = {r[0] for r in conn.execute(
+            "SELECT DISTINCT author FROM posts WHERE topic_id=? AND type!='decision'", (tid,))}
+        silent = [n for n in order if n not in posted]
+        if silent and len(silent) < len(order):
+            order = [n for n in order if n in posted] + silent
+            log(f"  {', '.join(silent)} posted nothing, so {order[0]} writes the decision")
         for attempt, name in enumerate(order, 1):
             chair = cfg["members"][name]
             if name != db.get_topic(conn, tid)["chair"]:
@@ -440,7 +457,8 @@ async def _run_topic(tid: int, cfg: dict, workdir: Path, rounds: int | None = No
 
 def open_topic(question: str, title: str = "", context: str = "", workdir: Path | None = None,
                members: list[str] | None = None, chair: str | None = None,
-               models: str | None = None, efforts: str | None = None) -> tuple[int, dict, Path]:
+               models: str | None = None, efforts: str | None = None,
+               timeout: float | None = None) -> tuple[int, dict, Path]:
     cfg = load_config()
     if chair:
         # The named chair goes first; the configured order still covers for it.
@@ -458,16 +476,16 @@ def open_topic(question: str, title: str = "", context: str = "", workdir: Path 
     conn = db.connect()
     title = title or (question.strip().splitlines()[0][:90])
     tid = db.create_topic(conn, title, question.strip(), names, "", context)
-    conn.execute("UPDATE topics SET chair=?, member_settings=? WHERE id=?",
-                 (chair_order(cfg, names, tid)[0], json.dumps(chosen) if chosen else "", tid))
+    conn.execute("UPDATE topics SET chair=?, member_settings=?, timeout_minutes=? WHERE id=?",
+                 (chair_order(cfg, names, tid)[0], json.dumps(chosen) if chosen else "", timeout, tid))
     log(f"Opened topic #{tid}: {title}")
     return tid, cfg, workdir
 
 
 def ask(question: str, title: str = "", context: str = "", workdir: Path | None = None,
         members: list[str] | None = None, chair: str | None = None, rounds: int | None = None,
-        models: str | None = None, efforts: str | None = None) -> int:
-    tid, cfg, workdir = open_topic(question, title, context, workdir, members, chair, models, efforts)
+        models: str | None = None, efforts: str | None = None, timeout: float | None = None) -> int:
+    tid, cfg, workdir = open_topic(question, title, context, workdir, members, chair, models, efforts, timeout)
     asyncio.run(run_topic(tid, cfg, workdir, rounds))
     return tid
 
@@ -475,8 +493,8 @@ def ask(question: str, title: str = "", context: str = "", workdir: Path | None 
 def ask_in_background(question: str, title: str = "", context: str = "", workdir: Path | None = None,
                       members: list[str] | None = None, chair: str | None = None,
                       rounds: int | None = None, models: str | None = None,
-                      efforts: str | None = None) -> tuple[int, Path]:
-    tid, _, workdir = open_topic(question, title, context, workdir, members, chair, models, efforts)
+                      efforts: str | None = None, timeout: float | None = None) -> tuple[int, Path]:
+    tid, _, workdir = open_topic(question, title, context, workdir, members, chair, models, efforts, timeout)
     return tid, start_in_background(tid, workdir, rounds)
 
 
@@ -496,6 +514,14 @@ def start_in_background(tid: int, workdir: Path, rounds: int | None = None) -> P
     # Claim the topic now, so `status` and `wait` see it running before the child starts.
     lock_file(tid).write_text(str(proc.pid))
     return out
+
+
+def set_timeout(tid: int, timeout: float | None):
+    """Change the time limit of a question that is not running, before resuming it."""
+    if timeout is not None:
+        conn = db.connect()
+        db.get_topic(conn, tid)
+        conn.execute("UPDATE topics SET timeout_minutes=? WHERE id=?", (timeout, tid))
 
 
 def resume(tid: int, workdir: Path | None = None, rounds: int | None = None):

@@ -76,6 +76,10 @@ class PerQuestionChoicesTest(unittest.TestCase):
         self.assertEqual((applied["claude"].model, applied["claude"].effort), ("sonnet", "medium"))
         self.assertEqual((applied["codex"].model, applied["codex"].effort), ("", "xhigh"))
         self.assertEqual(applied["agy"].model, "gemini-4-neon-low")
+        self.assertIsNone(topic["timeout_minutes"])
+        run.set_timeout(tid, 40)
+        self.assertEqual(run.with_topic_settings(run.load_config(), db.get_topic(db.connect(), tid))
+                         ["topic_timeout"], 40)
         # The settings file is untouched, so the next question uses the usual models.
         self.assertEqual(run.load_config()["members"]["claude"].model, "")
 

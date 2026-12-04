@@ -299,6 +299,7 @@ def post_html(conn, p, labels, by_id) -> str:
 
 def members_panel(conn, t, runs, posts, labels) -> str:
     members = [m for m in t["members"].split(",") if m]
+    taking_part = db.participation(conn, t["id"])
     out = ['<section class="card side"><h3>Members</h3><ul class=members>']
     for m in members:
         mine = [r for r in runs if r["member"] == m]
@@ -308,14 +309,15 @@ def members_panel(conn, t, runs, posts, labels) -> str:
             "SELECT COUNT(*) FROM votes v JOIN posts p ON p.id=v.post_id WHERE p.topic_id=? AND v.voter=?",
             (t["id"], m)).fetchone()[0]
         secs = sum(r["seconds"] or 0 for r in mine)
-        failed = sum(r["exit_code"] != 0 for r in mine)
+        note = db.participation_note(taking_part[m]) if m in taking_part else ""
         out.append(
             f"<li>{chip(m, labels.get(m, ''))}" + (" <span class=chair>writes the decision</span>" if m == t["chair"] else "")
             + f"<div class=model>{esc(model)}</div>"
             f"<div class='small mute'>{n_posts} posts · {n_votes} votes"
             + (f" · {duration(secs)} working" if secs else "")
-            + (f" · <span class=bad>{failed} step{'s' if failed != 1 else ''} failed</span>" if failed else "")
-            + "</div></li>")
+            + "</div>"
+            + (f"<div class='small bad'>{esc(note[:1].upper() + note[1:])}</div>" if note else "")
+            + "</li>")
     out.append("</ul>")
     if runs:
         start = min(r["started_at"] for r in runs)

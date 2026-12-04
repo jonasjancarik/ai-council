@@ -69,6 +69,8 @@ council config                   # where settings and the board are kept
 Options for `ask`: `--members claude,codex` (only some members), `--chair codex`, `--rounds 1`,
 `--model claude=sonnet,agy=gemini-4-neon-high` and `--effort medium` or `--effort codex=xhigh`
 (models and thinking effort for this question only; they override `council.toml`),
+`--timeout 40` (how long each member may take on each step; by default 15 minutes at high effort,
+twice that at xhigh and three times at max),
 `--context "..."` or `--context-file notes.md`, and `--cwd DIR` (the folder members may read;
 the default is the current folder). Pass `-` as the question to read it from stdin.
 
