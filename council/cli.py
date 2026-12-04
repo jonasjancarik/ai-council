@@ -17,25 +17,32 @@ PHASE_TEXT = {
 }
 
 
+def label_key(conn, tid: int) -> list[str]:
+    """Who Member A, B and C were, so a decision that names them by label can be read."""
+    models: dict[str, set] = {}
+    for r in db.topic_runs(conn, tid):
+        models.setdefault(r["member"], set()).add(db.describe_run(r))
+    labels = sorted(db.labels(conn, tid).items(), key=lambda kv: kv[1])
+    return [f"- {label} = {name}" + (f" ({'; '.join(sorted(models[name]))})" if name in models else "")
+            for name, label in labels]
+
+
 def decision_markdown(conn, tid: int) -> str:
     """The question and the decision, without the thread: what a caller usually needs."""
     topic = db.get_topic(conn, tid)
     posts = db.topic_posts(conn, tid)
     decision = next((p for p in posts if p["type"] == "decision"), None)
-    votes = dict(conn.execute(
-        "SELECT v.verdict, COUNT(*) FROM votes v JOIN posts p ON p.id=v.post_id"
-        " WHERE p.topic_id=? GROUP BY v.verdict", (tid,)).fetchall())
-    discussed = f"{len(posts) - bool(decision)} posts in the discussion"
-    if votes:
-        discussed += f" ({votes.get('support', 0)} support and {votes.get('oppose', 0)} oppose votes)"
-    return "\n".join([
+    out = [
         f"# #{tid} {topic['title']}",
-        f"{PHASE_TEXT[topic['phase']]} · members: {topic['members'].replace(',', ', ')} · "
-        f"decision written by {topic['chair']}",
+        f"{PHASE_TEXT[topic['phase']]} · decision written by {topic['chair']}",
         "", "## Question", "", topic["question"],
         "", "## Decision", "", decision["content"] if decision else "(no decision yet)",
-        "", f"{discussed}. Whole thread: council show {tid}",
-    ])
+    ]
+    if decision and "## Dissent" not in decision["content"]:
+        out += ["", "_The chair recorded no separate dissent. That does not prove the members all agreed._"]
+    out += ["", "## Who the members were", "", *label_key(conn, tid),
+            "", f"{len(posts) - bool(decision)} posts in the discussion. Whole thread: council show {tid}"]
+    return "\n".join(out)
 
 
 def status_text(conn, tid: int) -> str:
@@ -76,6 +83,7 @@ def topic_markdown(conn, tid: int) -> str:
     decision = next((p for p in posts if p["type"] == "decision"), None)
     if decision:
         out += ["", "## Decision", "", decision["content"]]
+    out += ["", "## Who the members were", "", *label_key(conn, tid)]
     out += ["", "## Thread"]
     for p in posts:
         if p["type"] == "decision":

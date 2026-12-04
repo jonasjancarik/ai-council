@@ -48,9 +48,13 @@ home folder. If your shell runs in a sandbox, run the council commands outside i
    `--timeout` while it exits with code 2, which means "not decided yet". Exit code 1 means the
    run stopped before a decision: `council status N` says why, and
    `council resume N --background` continues it.
-5. **Report back.** Give the decision, how strongly the members supported it and any dissent.
-   Don't present it as more certain than the members were. If the user wants the reasoning,
-   `council show N` prints the whole thread.
+5. **Report back.** Give the decision and how strongly the members supported it, as the chair
+   describes it. The members appear as Member A, B and C; "Who the members were" at the end
+   says which model each one was, so name them for the user. Report any dissent faithfully
+   and don't paraphrase it away. If there is no dissent section, don't present the decision as
+   unanimous. Run `council show N` and read the thread yourself when the user wants the
+   reasoning, or when the decision's account of support or dissent is unclear or doesn't add
+   up.
 
 ## Options for `ask`
 
