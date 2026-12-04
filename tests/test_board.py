@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from mcp.server.mcpserver.exceptions import ToolError
+
 from council import db, server
 
 MEMBERS = ["claude", "codex", "agy"]
@@ -123,7 +125,7 @@ class BoardTest(unittest.TestCase):
         for pid in (hidden, missing):
             msgs = []
             for call in (lambda: server.read_post(pid), lambda: server.vote(pid, "support")):
-                with self.assertRaises(db.BoardError) as cm:
+                with self.assertRaises(ToolError) as cm:
                     call()
                 msgs.append(str(cm.exception).replace(f"#{pid}", "#N"))
             errors.append(msgs)
@@ -151,8 +153,6 @@ class BoardTest(unittest.TestCase):
     def test_refusals_reach_the_member_as_readable_messages(self):
         # Without converting BoardError, the MCP SDK shows only "Error executing tool read_post".
         import asyncio
-
-        from mcp.server.mcpserver.exceptions import ToolError
 
         self.as_member("claude")
         with self.assertRaises(ToolError) as cm:
