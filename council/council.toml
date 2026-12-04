@@ -1,4 +1,8 @@
 # Who sits on the council and how a question runs.
+#
+# These are the built-in settings. To change them, run `council config --init`, which copies
+# this file to ~/.config/ai-council/council.toml, and edit that copy. Settings in your copy
+# replace the ones here; [members] replaces the whole member list.
 
 # Discussion rounds after everyone has published an independent answer.
 # The discussion stops early when a round produces no new posts.

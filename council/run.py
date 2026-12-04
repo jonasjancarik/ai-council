@@ -17,8 +17,22 @@ from pathlib import Path
 
 from . import db
 
-CONFIG = db.ROOT / "council.toml"
-SERVER = db.ROOT / ".venv" / "bin" / "council-mcp"
+DEFAULT_CONFIG = Path(__file__).with_name("council.toml")
+
+
+def config_path() -> Path:
+    """Your own settings file; the built-in council.toml fills in whatever it leaves out."""
+    if path := os.environ.get("COUNCIL_CONFIG"):
+        return Path(path).expanduser()
+    base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    return Path(base) / "ai-council" / "council.toml"
+
+
+def server_command() -> str:
+    """The board server from the same install as this process, so a council started through
+    uvx, uv tool or the repo's .venv gives its members the matching server."""
+    here = Path(sys.executable).parent / "council-mcp"
+    return str(here) if here.exists() else (shutil.which("council-mcp") or str(here))
 
 # Who writes the decision, in order of preference: the next one takes over when the one
 # before is not on the topic or fails to record a decision.
@@ -35,8 +49,11 @@ class Member:
     effort: str = ""
 
 
-def load_config(path: Path = CONFIG) -> dict:
-    cfg = tomllib.loads(path.read_text()) if path.exists() else {}
+def load_config(path: Path | None = None) -> dict:
+    cfg = tomllib.loads(DEFAULT_CONFIG.read_text()) if DEFAULT_CONFIG.exists() else {}
+    path = config_path() if path is None else path
+    if path.exists():
+        cfg |= tomllib.loads(path.read_text())
     cfg.setdefault("rounds", 2)
     cfg.setdefault("chair", DEFAULT_CHAIR_ORDER)
     cfg.setdefault("blind", True)
@@ -65,12 +82,12 @@ def server_args(member: Member, blind: bool) -> list[str]:
 
 def ensure_agy_registered(member: Member, blind: bool):
     """agy only reads MCP servers from its own config, so register (or update) the board there."""
-    cmd = ["agy", "mcp", "add", "council", str(SERVER), *server_args(member, blind)]
+    cmd = ["agy", "mcp", "add", "council", server_command(), *server_args(member, blind)]
     subprocess.run(cmd, check=True, capture_output=True, text=True)
 
 
 def build_command(member: Member, prompt: str, workdir: Path, blind: bool, agy_log: Path) -> list[str]:
-    srv = [str(SERVER), *server_args(member, blind)]
+    srv = [server_command(), *server_args(member, blind)]
     if member.cli == "claude":
         mcp = {"mcpServers": {"council": {"command": srv[0], "args": srv[1:]}}}
         cmd = [
@@ -182,7 +199,7 @@ async def wake(member: Member, prompt: str, workdir: Path, logfile: Path, cfg: d
         db.connect(), tid, member.name, step, round_, member.cli,
         model or member.model, model != "",
         effort or member.effort, effort != "",
-        started, secs, exit_code, tokens, str(logfile.relative_to(db.ROOT)),
+        started, secs, exit_code, tokens, str(logfile.relative_to(db.data_dir())),
     )
     what = f"{model or member.model or 'default model'}, {effort or member.effort or 'default'} effort"
     if exit_code is None:
@@ -282,11 +299,19 @@ def check_clis(members: list[Member]):
     missing = [m.cli for m in members if not shutil.which(m.cli)]
     if missing:
         raise SystemExit(f"These CLIs are not installed: {', '.join(missing)}")
-    if not SERVER.exists():
-        raise SystemExit("The board server is not installed yet. Run `uv sync` in the council folder.")
+    if not Path(server_command()).exists():
+        raise SystemExit("The board server (council-mcp) is missing from this install. Reinstall ai-council.")
 
 
 async def run_topic(tid: int, cfg: dict, workdir: Path, rounds: int | None = None):
+    claim(tid)
+    try:
+        await _run_topic(tid, cfg, workdir, rounds)
+    finally:
+        release(tid)
+
+
+async def _run_topic(tid: int, cfg: dict, workdir: Path, rounds: int | None = None):
     conn = db.connect()
     topic = db.get_topic(conn, tid)
     members = [cfg["members"][n] for n in topic["members"].split(",") if n]
@@ -296,7 +321,7 @@ async def run_topic(tid: int, cfg: dict, workdir: Path, rounds: int | None = Non
             ensure_agy_registered(m, cfg["blind"])
     rounds = cfg["rounds"] if rounds is None else rounds
     n = len(members)
-    runs = db.ROOT / "data" / "runs" / f"topic-{tid}"
+    runs = db.runs_dir() / f"topic-{tid}"
 
     if topic["phase"] == "independent":
         todo = [
@@ -365,8 +390,8 @@ async def run_topic(tid: int, cfg: dict, workdir: Path, rounds: int | None = Non
     log(f"Topic #{tid} is decided.")
 
 
-def ask(question: str, title: str = "", context: str = "", workdir: Path | None = None,
-        members: list[str] | None = None, chair: str | None = None, rounds: int | None = None) -> int:
+def open_topic(question: str, title: str = "", context: str = "", workdir: Path | None = None,
+               members: list[str] | None = None, chair: str | None = None) -> tuple[int, dict, Path]:
     cfg = load_config()
     if chair:
         # The named chair goes first; the configured order still covers for it.
@@ -375,22 +400,88 @@ def ask(question: str, title: str = "", context: str = "", workdir: Path | None 
     names = members or list(cfg["members"])
     unknown = [m for m in names if m not in cfg["members"]]
     if unknown:
-        raise SystemExit(f"Unknown member(s): {', '.join(unknown)}. Members are set in council.toml.")
+        raise SystemExit(f"Unknown member(s): {', '.join(unknown)}. Members are set in council.toml "
+                         f"(yours: {config_path()}).")
+    check_clis([cfg["members"][n] for n in names])
     workdir = (workdir or Path.cwd()).resolve()
-    if workdir != db.ROOT and not context:
-        context = f"Working directory: {workdir}"
+    context = f"Working directory: {workdir}" + (f"\n\n{context.strip()}" if context.strip() else "")
     conn = db.connect()
     title = title or (question.strip().splitlines()[0][:90])
     tid = db.create_topic(conn, title, question.strip(), names, "", context)
     conn.execute("UPDATE topics SET chair=? WHERE id=?", (chair_order(cfg, names, tid)[0], tid))
     log(f"Opened topic #{tid}: {title}")
+    return tid, cfg, workdir
+
+
+def ask(question: str, title: str = "", context: str = "", workdir: Path | None = None,
+        members: list[str] | None = None, chair: str | None = None, rounds: int | None = None) -> int:
+    tid, cfg, workdir = open_topic(question, title, context, workdir, members, chair)
     asyncio.run(run_topic(tid, cfg, workdir, rounds))
     return tid
+
+
+def ask_in_background(question: str, title: str = "", context: str = "", workdir: Path | None = None,
+                      members: list[str] | None = None, chair: str | None = None,
+                      rounds: int | None = None) -> tuple[int, Path]:
+    tid, _, workdir = open_topic(question, title, context, workdir, members, chair)
+    return tid, start_in_background(tid, workdir, rounds)
+
+
+def start_in_background(tid: int, workdir: Path, rounds: int | None = None) -> Path:
+    """Run the topic in a separate process that keeps going after this command returns.
+    Follow it with `council status N` or `council wait N`. Returns the progress log."""
+    if pid := running_pid(tid):
+        raise SystemExit(f"Topic #{tid} is already running (process {pid}). Follow it with: council wait {tid}")
+    out = orchestrator_log(tid)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [sys.executable, "-m", "council.cli", "resume", str(tid), "--cwd", str(workdir)]
+    if rounds is not None:
+        cmd += ["--rounds", str(rounds)]
+    with out.open("a") as f:
+        proc = subprocess.Popen(cmd, cwd=workdir, stdin=subprocess.DEVNULL, stdout=f,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+    # Claim the topic now, so `status` and `wait` see it running before the child starts.
+    lock_file(tid).write_text(str(proc.pid))
+    return out
 
 
 def resume(tid: int, workdir: Path | None = None, rounds: int | None = None):
     cfg = load_config()
     asyncio.run(run_topic(tid, cfg, (workdir or Path.cwd()).resolve(), rounds))
+
+
+# ---------- is a topic still being worked on? ----------
+
+def lock_file(tid: int) -> Path:
+    return db.runs_dir() / f"topic-{tid}" / "running.pid"
+
+
+def orchestrator_log(tid: int) -> Path:
+    return db.runs_dir() / f"topic-{tid}" / "council.log"
+
+
+def running_pid(tid: int) -> int | None:
+    """The process working on the topic, or None if nothing is."""
+    try:
+        pid = int(lock_file(tid).read_text().strip())
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        return None
+    return pid
+
+
+def claim(tid: int):
+    pid = running_pid(tid)
+    if pid and pid != os.getpid():
+        raise SystemExit(f"Topic #{tid} is already being run (process {pid}). "
+                         f"Follow it with: council wait {tid}")
+    lock_file(tid).parent.mkdir(parents=True, exist_ok=True)
+    lock_file(tid).write_text(str(os.getpid()))
+
+
+def release(tid: int):
+    if running_pid(tid) in (None, os.getpid()):
+        lock_file(tid).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

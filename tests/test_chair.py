@@ -33,6 +33,7 @@ class ChairOrderTest(unittest.TestCase):
 class ChairFallbackTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        os.environ["COUNCIL_HOME"] = self.tmp.name  # run logs and locks stay out of your real board
         os.environ["COUNCIL_DB"] = str(Path(self.tmp.name) / "board.db")
         self.conn = db.connect()
         self.tid = db.create_topic(self.conn, "T", "Q?", MEMBERS, "agy")

@@ -15,8 +15,17 @@ import string
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DB = ROOT / "data" / "council.db"
+def data_dir() -> Path:
+    """Where the board and the run logs live: the same place whichever install or folder the
+    council runs from, so every project shares one board."""
+    if home := os.environ.get("COUNCIL_HOME"):
+        return Path(home).expanduser()
+    base = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
+    return Path(base) / "ai-council"
+
+
+def runs_dir() -> Path:
+    return data_dir() / "runs"
 
 PHASES = ("independent", "discussion", "decision", "closed")
 POST_TYPES = ("proposal", "evidence", "objection", "question", "answer", "revision", "decision")
@@ -93,7 +102,7 @@ END;
 
 
 def db_path() -> Path:
-    return Path(os.environ.get("COUNCIL_DB") or DEFAULT_DB)
+    return Path(os.environ.get("COUNCIL_DB") or data_dir() / "council.db")
 
 
 def connect(path: Path | None = None) -> sqlite3.Connection:
