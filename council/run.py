@@ -20,6 +20,10 @@ from . import db
 CONFIG = db.ROOT / "council.toml"
 SERVER = db.ROOT / ".venv" / "bin" / "council-mcp"
 
+# Who writes the decision, in order of preference: the next one takes over when the one
+# before is not on the topic or fails to record a decision.
+DEFAULT_CHAIR_ORDER = ["agy", "claude", "codex"]
+
 READONLY_CLAUDE_TOOLS = ["mcp__council__*", "Read", "Grep", "Glob", "WebSearch", "WebFetch"]
 
 
@@ -34,7 +38,7 @@ class Member:
 def load_config(path: Path = CONFIG) -> dict:
     cfg = tomllib.loads(path.read_text()) if path.exists() else {}
     cfg.setdefault("rounds", 2)
-    cfg.setdefault("chair", "rotate")
+    cfg.setdefault("chair", DEFAULT_CHAIR_ORDER)
     cfg.setdefault("blind", True)
     cfg.setdefault("timeout_minutes", 15)
     members = cfg.get("members") or {
@@ -256,12 +260,22 @@ def prompt_decision(member, n, tid):
 
 # ---------- phases ----------
 
-def pick_chair(cfg, members: list[Member], tid: int) -> str:
-    if cfg["chair"] != "rotate":
-        if cfg["chair"] not in {m.name for m in members}:
-            raise SystemExit(f"The chair '{cfg['chair']}' is not one of the members.")
-        return cfg["chair"]
-    return members[(tid - 1) % len(members)].name
+def chair_order(cfg, names: list[str], tid: int, first: str | None = None) -> list[str]:
+    """The topic's members in the order they should try to write the decision."""
+    pref = cfg["chair"]
+    if pref == "rotate":
+        k = (tid - 1) % len(names)
+        order = names[k:] + names[:k]
+    else:
+        pref = [pref] if isinstance(pref, str) else list(pref)
+        unknown = [p for p in pref if p not in cfg["members"]]
+        if unknown:
+            raise SystemExit(f"The chair setting names unknown member(s): {', '.join(unknown)}.")
+        # Members the setting leaves out come last, in the order they sit on the council.
+        order = [p for p in pref if p in names] + [n for n in names if n not in pref]
+    if first in names:
+        order = [first] + [n for n in order if n != first]
+    return order
 
 
 def check_clis(members: list[Member]):
@@ -334,15 +348,20 @@ async def run_topic(tid: int, cfg: dict, workdir: Path, rounds: int | None = Non
 
     topic = db.get_topic(conn, tid)
     if topic["phase"] == "decision":
-        chair = cfg["members"][topic["chair"]]
-        for attempt in (1, 2):
-            log(f"Decision: {chair.name} is writing it" + (" (second try)" if attempt == 2 else ""))
-            await wake(chair, prompt_decision(chair, n, tid), workdir, runs / f"decision-{attempt}.log", cfg,
-                       tid, "decision", 0)
+        order = chair_order(cfg, [m.name for m in members], tid, first=topic["chair"])
+        for attempt, name in enumerate(order, 1):
+            chair = cfg["members"][name]
+            if name != db.get_topic(conn, tid)["chair"]:
+                log(f"  {name} takes over as chair")
+                conn.execute("UPDATE topics SET chair=? WHERE id=?", (name, tid))
+            log(f"Decision: {name} is writing it")
+            await wake(chair, prompt_decision(chair, n, tid), workdir,
+                       runs / f"decision-{attempt}-{name}.log", cfg, tid, "decision", 0)
             if db.get_topic(conn, tid)["phase"] == "closed":
                 break
+            log(f"  {name} did not record a decision")
         else:
-            raise SystemExit(f"Topic #{tid}: the chair did not record a decision. Logs: {runs}")
+            raise SystemExit(f"Topic #{tid}: no member recorded a decision. Logs: {runs}")
     log(f"Topic #{tid} is decided.")
 
 
@@ -350,7 +369,9 @@ def ask(question: str, title: str = "", context: str = "", workdir: Path | None 
         members: list[str] | None = None, chair: str | None = None, rounds: int | None = None) -> int:
     cfg = load_config()
     if chair:
-        cfg["chair"] = chair
+        # The named chair goes first; the configured order still covers for it.
+        rest = cfg["chair"] if isinstance(cfg["chair"], list) else []
+        cfg["chair"] = [chair] + [c for c in rest if c != chair]
     names = members or list(cfg["members"])
     unknown = [m for m in names if m not in cfg["members"]]
     if unknown:
@@ -361,8 +382,7 @@ def ask(question: str, title: str = "", context: str = "", workdir: Path | None 
     conn = db.connect()
     title = title or (question.strip().splitlines()[0][:90])
     tid = db.create_topic(conn, title, question.strip(), names, "", context)
-    conn.execute("UPDATE topics SET chair=? WHERE id=?",
-                 (pick_chair(cfg, [cfg["members"][n] for n in names], tid), tid))
+    conn.execute("UPDATE topics SET chair=? WHERE id=?", (chair_order(cfg, names, tid)[0], tid))
     log(f"Opened topic #{tid}: {title}")
     asyncio.run(run_topic(tid, cfg, workdir, rounds))
     return tid

@@ -67,7 +67,7 @@ def main(argv=None):
     a.add_argument("--context-file", type=Path, help="read background from a file")
     a.add_argument("--cwd", type=Path, help="folder the members may read (default: current folder)")
     a.add_argument("--members", help="comma-separated subset of members, e.g. claude,codex")
-    a.add_argument("--chair", help="member who writes the decision (default from council.toml)")
+    a.add_argument("--chair", help="member who should write the decision; the chair order in council.toml covers for it")
     a.add_argument("--rounds", type=int, help="discussion rounds (default from council.toml)")
 
     r = sub.add_parser("resume", help="continue a topic that stopped before its decision")

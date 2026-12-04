@@ -4,8 +4,10 @@
 # The discussion stops early when a round produces no new posts.
 rounds = 2
 
-# Who writes the final decision: a member name, or "rotate" to take turns by topic.
-chair = "rotate"
+# Who writes the final decision, in order of preference. If the first is not on the topic or
+# fails to record a decision (quota, error, time limit), the next one takes over.
+# Use "rotate" instead to take turns by topic.
+chair = ["agy", "claude", "codex"]
 
 # Hide which model wrote which post from the other members (the web view always shows names).
 blind = true

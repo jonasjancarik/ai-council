@@ -14,8 +14,10 @@ searchable board. They never see each other's sessions, only what is posted on t
    so a member that happens to finish later isn't answering an argument the others never saw.
    Vote counts stay hidden from members until the discussion is over.
    The discussion ends after `rounds`, or sooner if a round produces no new posts.
-3. **Decision.** The chair (rotating by default) reads the whole thread and records the decision
-   with the evidence it rests on. Disagreement that was not settled is kept as dissent.
+3. **Decision.** The chair reads the whole thread and records the decision
+   with the evidence it rests on. Disagreement that was not settled is kept as dissent. The chair
+   is the first available member in `chair` in `council.toml`: Antigravity by default, then
+   Claude, then Codex. If the chair fails to record a decision, the next one takes over.
 
 On the board, authors are labelled Member A, B and C, so members can't favour or discount a
 particular model. The letters come from a random order chosen for each topic, and each member sees
